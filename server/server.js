@@ -6014,6 +6014,25 @@ async function createPost({ req, res, user }) {
   if (networks.length === 0) {
     throw new HttpError(400, "At least one network is required", "NO_NETWORK");
   }
+  if (data.scheduleMode !== "save_in_folder") {
+    for (const provider of SOCIAL_MANAGED_PROVIDERS) {
+      if (!networks.includes(provider)) continue;
+      const account = await getSocialAccount(provider, userId, { refresh: false });
+      if (!account?.access_token) {
+        throw new HttpError(409, SOCIAL_PROVIDER_LABELS[provider] + " is not connected. Connect it from Settings > Channels first.", "SOCIAL_ACCOUNT_NOT_CONNECTED");
+      }
+      const expiresAt = account.access_expires_at ? new Date(account.access_expires_at).getTime() : Infinity;
+      if (expiresAt <= Date.now() + 30000) {
+        throw new HttpError(409, SOCIAL_PROVIDER_LABELS[provider] + " needs to be reconnected before publishing.", "SOCIAL_TOKEN_EXPIRED");
+      }
+      const ownMedia = files.filter((f) => f.fieldname === "media_" + provider);
+      const providerMedia = ownMedia.length ? ownMedia : files.filter((f) => f.fieldname === "media");
+      if (providerMedia.length) {
+        throw new HttpError(400, SOCIAL_PROVIDER_LABELS[provider] + " currently supports text-only publishing in Stone. Remove its attached media or select a media-supported channel.", "SOCIAL_TEXT_ONLY");
+      }
+    }
+  }
+
   if (networks.includes("threads") && data.scheduleMode !== "save_in_folder") {
     // On refuse dès maintenant ce que Threads refuserait au moment de publier,
     // avant d'enregistrer le post ou d'envoyer les fichiers.
@@ -6089,6 +6108,14 @@ async function createPost({ req, res, user }) {
         post.published_at = new Date().toISOString();
       }
     }
+    for (const post of (inserted || []).filter((item) => SOCIAL_MANAGED_PROVIDERS.includes(item.network) && item.status === "external")) {
+      const externalId = await publishSocialScheduledPost(post);
+      if (externalId) {
+        post.status = "published";
+        post.external_id = externalId;
+        post.published_at = new Date().toISOString();
+      }
+    }
   }
   sendJson(res, 200, { success: true, posts: inserted });
 }
@@ -6140,9 +6167,19 @@ async function publishDueScheduledPosts() {
     try { await publishThreadsScheduledPost(post); }
     catch (error) { console.warn("[threads] scheduled publication failed:", post.id, error?.message || error); }
   }
+  const { data: dueSocial, error: socialError } = await supabaseAdmin
+    .from("scheduled_posts").select("*").in("network", SOCIAL_MANAGED_PROVIDERS)
+    .eq("status", "external").lte("scheduled_at", nowIso).order("scheduled_at").limit(50);
+  if (socialError) console.warn("[social] scheduled query failed:", socialError.message);
+  else for (const post of dueSocial || []) {
+    try { await publishSocialScheduledPost(post); }
+    catch (error) { console.warn("[social] scheduled publication failed:", post.id, error?.message || error); }
+  }
   const { error } = await supabaseAdmin.from("scheduled_posts")
     .update({ status: "published", published_at: nowIso })
-    .in("status", ["scheduled", "external"]).neq("network", "threads").lte("scheduled_at", nowIso);
+    .in("status", ["scheduled", "external"])
+    .not("network", "in", "(threads,facebook,linkedin,x,bluesky,mastodon,google_business)")
+    .lte("scheduled_at", nowIso);
   if (error) console.warn("[posts] status refresh failed:", error.message);
 }
 
