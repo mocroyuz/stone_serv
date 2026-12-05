@@ -177,7 +177,11 @@ function dedupeCallback(key, fn) {
   if (cached && cached.expires > Date.now()) return cached.promise;
   const promise = fn();
   callbackCache.set(key, { promise, expires: Date.now() + CALLBACK_TTL_MS });
-  promise.catch(() => callbackCache.delete(key));
+  // On garde aussi les échecs en cache : un code OAuth ne sert qu'une fois,
+  // donc rejouer le même callback (double chargement, retry d'un proxy…)
+  // échouerait forcément avec « code déjà utilisé » et masquerait la vraie
+  // erreur du premier passage.
+  promise.catch(() => {});
   return promise;
 }
 setInterval(() => {
@@ -8540,6 +8544,23 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
     redirectTo(res, frontBase + "&threads=1");
   } catch (error) {
     console.error("[threads:callback]", error?.message || error);
+    // Le même callback peut arriver deux fois (une autre instance, un retry du
+    // proxy, un rechargement). Le second passage reçoit alors
+    // « used_authorization_code » alors que le premier a peut-être réussi :
+    // si le compte vient d'être enregistré, la connexion est bonne.
+    if (error?.code === "THREADS_TOKEN_EXCHANGE_FAILED" && /used_authorization_code|4279030/.test(String(error.message))) {
+      try {
+        const { data: row } = await supabaseAdmin.from("threads_accounts")
+          .select("updated_at, account_id").eq("user_id", userId).maybeSingle();
+        const updatedAt = new Date(row?.updated_at || 0).getTime();
+        if (row?.account_id && Date.now() - updatedAt < 10 * 60 * 1000) {
+          return redirectTo(res, frontBase + "&threads=1");
+        }
+      } catch (lookupError) {
+        console.warn("[threads:callback] account lookup failed:", lookupError?.message || lookupError);
+      }
+      return redirectError("Ce lien de connexion Threads a déjà été utilisé. Relance la connexion depuis la page Channels.");
+    }
     redirectError(error?.message || "threads_callback_failed");
   }
 });
