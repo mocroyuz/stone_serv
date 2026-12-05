@@ -652,8 +652,42 @@ const THREADS_APP_SECRET = env("THREADS_APP_SECRET");
 const THREADS_REDIRECT_URI = env("THREADS_REDIRECT_URI") || `${APP_URL}/auth/threads/callback`;
 const THREADS_SCOPES = (env("THREADS_SCOPES") || "threads_basic,threads_content_publish")
   .split(/[\s,]+/).filter(Boolean).join(",");
-const THREADS_API = String(env("THREADS_API_BASE") || "https://graph.threads.net").replace(/\/+$/, "");
+// Base sans version pour les endpoints OAuth (oauth/access_token, access_token,
+// refresh_access_token) ; base versionnée (v1.0 par défaut) pour l'API Graph
+// (/me, /{id}/threads, /{id}/threads_publish…), comme dans la doc Meta.
+const THREADS_API = String(env("THREADS_API_BASE") || "https://graph.threads.net")
+  .replace(/\/+$/, "").replace(/\/v\d+(\.\d+)?$/, "");
+const THREADS_GRAPH_API = THREADS_API + "/" + (env("THREADS_API_VERSION") || "v1.0").replace(/^\/+|\/+$/g, "");
 const threadsEnabled = Boolean(THREADS_APP_ID && THREADS_APP_SECRET && THREADS_REDIRECT_URI);
+
+// Erreur la plus fréquente avec Threads : utiliser l'App ID « principal » de
+// l'app Meta au lieu du « Threads App ID » (Cas d'usage > Threads > Paramètres).
+// Meta répond alors « Invalid parameter » à l'échange du code.
+const threadsConfigWarnings = [];
+if (THREADS_APP_ID && !/^\d+$/.test(THREADS_APP_ID)) {
+  threadsConfigWarnings.push("THREADS_APP_ID doit être un identifiant numérique (le « Threads App ID »).");
+}
+if (THREADS_APP_ID && (THREADS_APP_ID === META_APP_ID || THREADS_APP_ID === INSTAGRAM_APP_ID)) {
+  threadsConfigWarnings.push("THREADS_APP_ID est identique à l'App ID Meta/Instagram : utilisez le « Threads App ID » et le « Threads App Secret » de l'app.");
+}
+if (THREADS_APP_SECRET && (THREADS_APP_SECRET === META_APP_SECRET || THREADS_APP_SECRET === INSTAGRAM_APP_SECRET)) {
+  threadsConfigWarnings.push("THREADS_APP_SECRET est identique au secret Meta/Instagram : utilisez le « Threads App Secret ».");
+}
+for (const warning of threadsConfigWarnings) console.warn("[threads:config]", warning);
+
+// Transforme une réponse d'erreur Meta/Threads en message lisible, en gardant
+// le détail utile (error_user_msg, code, sous-code) au lieu du seul
+// « Invalid parameter ».
+function threadsErrorMessage(data, fallback) {
+  const err = data?.error && typeof data.error === "object" ? data.error : null;
+  const base = err?.error_user_msg || err?.message || data?.error_message ||
+    (typeof data?.error === "string" ? data.error : "") || fallback;
+  const code = err?.code ?? data?.error_code;
+  const subcode = err?.error_subcode;
+  const title = err?.error_user_title && err.error_user_title !== base ? err.error_user_title + " — " : "";
+  const suffix = code ? ` (code ${code}${subcode ? "/" + subcode : ""})` : "";
+  return String(title + base + suffix);
+}
 
 
 // ============================================================
@@ -8323,13 +8357,13 @@ async function getThreadsAccount(userId, { refresh = true } = {}) {
 }
 
 async function threadsApiRequest(path, { method = "GET", params = {}, token } = {}) {
-  const url = new URL(THREADS_API + path);
+  const url = new URL(THREADS_GRAPH_API + path);
   if (method === "GET" || method === "DELETE") {
     const query = new URLSearchParams({ ...Object.fromEntries(Object.entries(params).map(([k,v]) => [k, String(v)])), access_token: token });
     url.search = query.toString();
     const result = await fetchJson(url.toString(), method === "DELETE" ? { method: "DELETE" } : {}, 30000);
     if (!result.response.ok || result.data?.error) {
-      throw new HttpError(upstreamStatus(result.response.status), result.data?.error?.message || result.data?.error_message || "Threads API request failed", "THREADS_API_ERROR");
+      throw new HttpError(upstreamStatus(result.response.status), threadsErrorMessage(result.data, "Threads API request failed"), "THREADS_API_ERROR");
     }
     return result.data;
   }
@@ -8344,7 +8378,7 @@ async function threadsApiRequest(path, { method = "GET", params = {}, token } = 
     body,
   }, 45000);
   if (!result.response.ok || result.data?.error) {
-    throw new HttpError(upstreamStatus(result.response.status), result.data?.error?.message || result.data?.error_message || "Threads API request failed", "THREADS_API_ERROR");
+    throw new HttpError(upstreamStatus(result.response.status), threadsErrorMessage(result.data, "Threads API request failed"), "THREADS_API_ERROR");
   }
   return result.data;
 }
@@ -8438,6 +8472,7 @@ async function publishThreadsScheduledPost(post) {
 route("POST", "/api/threads/auth/url", async ({ res, user }) => {
   await assertChannelConnectionAllowed(user, "threads");
   if (!threadsEnabled) throw new HttpError(503, "Threads OAuth is not configured", "THREADS_NOT_CONFIGURED");
+  if (threadsConfigWarnings.length) throw new HttpError(503, threadsConfigWarnings.join(" "), "THREADS_MISCONFIGURED");
   if (!TOKEN_ENCRYPTION_KEY) throw new HttpError(503, "TOKEN_ENCRYPTION_KEY must be configured before connecting Threads.", "THREADS_ENCRYPTION_NOT_CONFIGURED");
   const params = new URLSearchParams({
     client_id: THREADS_APP_ID, redirect_uri: THREADS_REDIRECT_URI,
@@ -8448,9 +8483,12 @@ route("POST", "/api/threads/auth/url", async ({ res, user }) => {
 
 route("GET", "/auth/threads/callback", async ({ res, url }) => {
   const frontBase = APP_URL + "/settings?section=channels";
-  const redirectError = message => redirectTo(res, frontBase + "&threads_error=" + encodeURIComponent(String(message || "threads_callback_failed").slice(0, 300)));
-  const oauthError = url.searchParams.get("error_description") || url.searchParams.get("error");
-  if (oauthError) return redirectError(oauthError);
+  const redirectError = message => redirectTo(res, frontBase + "&threads_error=" + encodeURIComponent(String(message || "threads_callback_failed").slice(0, 500)));
+  const oauthError = url.searchParams.get("error_description") || url.searchParams.get("error_message") || url.searchParams.get("error");
+  if (oauthError) {
+    console.error("[threads:callback] authorization error", url.searchParams.toString().slice(0, 500));
+    return redirectError("Autorisation Threads refusée : " + oauthError);
+  }
   const code = url.searchParams.get("code");
   if (!code || code.length > 2048) return redirectError("missing_code");
   const stateInfo = extractOAuthState("threads", url.searchParams.get("state"));
@@ -8467,7 +8505,9 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
         }),
       }, 20000);
       if (!tokenResponse.response.ok || !tokenResponse.data?.access_token) {
-        throw new HttpError(400, tokenResponse.data?.error_message || tokenResponse.data?.error?.message || "Threads token exchange failed", "THREADS_TOKEN_EXCHANGE_FAILED");
+        console.error("[threads:callback] token exchange failed", tokenResponse.response.status, JSON.stringify(tokenResponse.data || {}).slice(0, 1000));
+        const hint = threadsConfigWarnings.length ? " " + threadsConfigWarnings.join(" ") : "";
+        throw new HttpError(400, "Échange du code Threads refusé : " + threadsErrorMessage(tokenResponse.data, "Threads token exchange failed") + hint, "THREADS_TOKEN_EXCHANGE_FAILED");
       }
       const longUrl = new URL(THREADS_API + "/access_token");
       longUrl.search = new URLSearchParams({
@@ -8476,10 +8516,16 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
       }).toString();
       const longResult = await fetchJson(longUrl.toString(), {}, 20000);
       if (!longResult.response.ok || !longResult.data?.access_token || !Number(longResult.data?.expires_in)) {
-        throw new HttpError(502, longResult.data?.error?.message || longResult.data?.error_message || "Threads long-lived token exchange failed. Please reconnect.", "THREADS_LONG_TOKEN_EXCHANGE_FAILED");
+        console.error("[threads:callback] long-lived exchange failed", longResult.response.status, JSON.stringify(longResult.data || {}).slice(0, 1000));
+        throw new HttpError(502, "Jeton Threads longue durée refusé : " + threadsErrorMessage(longResult.data, "Threads long-lived token exchange failed. Please reconnect."), "THREADS_LONG_TOKEN_EXCHANGE_FAILED");
       }
       const token = longResult.data.access_token;
-      const profile = await threadsApiRequest("/me", { token, params: { fields: "id,username,threads_profile_picture_url" } });
+      let profile;
+      try {
+        profile = await threadsApiRequest("/me", { token, params: { fields: "id,username,threads_profile_picture_url" } });
+      } catch (error) {
+        throw new HttpError(502, "Lecture du profil Threads impossible : " + (error?.message || "erreur inconnue"), "THREADS_PROFILE_FAILED");
+      }
       if (!profile?.id) throw new HttpError(502, "Unable to read Threads profile", "THREADS_PROFILE_FAILED");
       const now = new Date().toISOString();
       const { error } = await supabaseAdmin.from("threads_accounts").upsert({
