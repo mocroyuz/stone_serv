@@ -2561,6 +2561,12 @@ const CHANNEL_ACCOUNT_TABLES = {
   youtube: "youtube_accounts",
   instagram: "instagram_accounts",
   threads: "threads_accounts",
+  facebook: "social_accounts",
+  linkedin: "social_accounts",
+  x: "social_accounts",
+  bluesky: "social_accounts",
+  mastodon: "social_accounts",
+  google_business: "social_accounts",
 };
 
 async function assertChannelConnectionAllowed(user, provider) {
@@ -2584,10 +2590,12 @@ async function assertChannelConnectionAllowed(user, provider) {
 
   const results = await Promise.all(
     Object.entries(CHANNEL_ACCOUNT_TABLES).map(async ([key, table]) => {
-      const { count, error } = await supabaseAdmin
+      let query = supabaseAdmin
         .from(table)
         .select("user_id", { count: "exact", head: true })
         .eq("user_id", user.id);
+      if (table === "social_accounts") query = query.eq("provider", key);
+      const { count, error } = await query;
       if (error) throw dbError(`${table} channel entitlement check`, error);
       return { key, count: Number(count || 0) };
     })
@@ -6154,6 +6162,7 @@ const USER_EXPORT_TABLES = [
   "youtube_accounts",
   "pinterest_accounts",
   "threads_accounts",
+  "social_accounts",
   "canva_accounts",
   "dropbox_accounts",
   "google_drive_accounts",
