@@ -9173,6 +9173,710 @@ route(
 );
 
 // ============================================================
+// SOCIAL PROVIDERS — OAuth, secure account storage and publishing
+// ============================================================
+const SOCIAL_PROVIDER_LABELS = {
+  facebook: "Facebook",
+  linkedin: "LinkedIn",
+  x: "X",
+  bluesky: "Bluesky",
+  mastodon: "Mastodon",
+  google_business: "Google Business Profile",
+};
+
+function socialRedirect(res, provider, error) {
+  const base = APP_URL + "/settings?section=channels";
+  const query = error
+    ? "&" + provider + "_error=" + encodeURIComponent(String(error).slice(0, 500))
+    : "&" + provider + "=1";
+  redirectTo(res, base + query);
+}
+
+function socialHttpError(provider, result, fallback) {
+  const data = result?.data || {};
+  const message =
+    data?.error?.message ||
+    data?.message ||
+    data?.error_description ||
+    (typeof data?.error === "string" ? data.error : "") ||
+    fallback ||
+    (provider + " API request failed");
+  return new HttpError(
+    upstreamStatus(result?.response?.status || 502),
+    SOCIAL_PROVIDER_LABELS[provider] + ": " + String(message).slice(0, 800),
+    "SOCIAL_PROVIDER_API_ERROR"
+  );
+}
+
+async function socialFetchJson(provider, url, options = {}, timeout = 30000) {
+  let result;
+  try {
+    result = await fetchJson(url, options, timeout);
+  } catch (error) {
+    throw upstreamError(SOCIAL_PROVIDER_LABELS[provider], error);
+  }
+  if (!result.response.ok || result.data?.error || result.data?.errors) {
+    throw socialHttpError(provider, result, "The provider rejected the request.");
+  }
+  return result.data;
+}
+
+async function saveSocialOAuthState(provider, state, userId, extras = {}) {
+  const row = {
+    state_hash: sha256(state),
+    provider,
+    user_id: userId,
+    verifier: extras.verifier ? encryptSecret(extras.verifier) : null,
+    client_id: extras.client_id || null,
+    client_secret: extras.client_secret ? encryptSecret(extras.client_secret) : null,
+    instance_url: extras.instance_url || null,
+    expires_at: iso(Date.now() + 10 * 60 * 1000),
+  };
+  const { error } = await supabaseAdmin.from("social_oauth_states").insert(row);
+  if (error) throw dbError("social_oauth_states.insert", error);
+}
+
+async function consumeSocialOAuthState(provider, state) {
+  const { data, error } = await supabaseAdmin
+    .from("social_oauth_states")
+    .delete()
+    .eq("state_hash", sha256(state || ""))
+    .select("*")
+    .maybeSingle();
+  if (error) throw dbError("social_oauth_states.consume", error);
+  if (!data || data.provider !== provider) {
+    throw new HttpError(400, "The social connection request is missing, expired or already used.", "SOCIAL_OAUTH_STATE_INVALID");
+  }
+  if (new Date(data.expires_at || 0).getTime() <= Date.now()) {
+    throw new HttpError(400, "The social connection request has expired. Start again from Channels.", "SOCIAL_OAUTH_STATE_EXPIRED");
+  }
+  return {
+    ...data,
+    verifier: decryptSecret(data.verifier),
+    client_secret: decryptSecret(data.client_secret),
+  };
+}
+
+async function getSocialAccount(provider, userId, { refresh = true } = {}) {
+  const { data, error } = await supabaseAdmin
+    .from("social_accounts")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("provider", provider)
+    .maybeSingle();
+  if (error) throw dbError("social_accounts.select", error);
+  if (!data?.access_token) return null;
+  let account = {
+    ...data,
+    access_token: decryptSecret(data.access_token),
+    refresh_token: decryptSecret(data.refresh_token),
+    client_secret: decryptSecret(data.client_secret),
+  };
+  const expiresAt = account.access_expires_at ? new Date(account.access_expires_at).getTime() : Infinity;
+  if (!refresh || expiresAt > Date.now() + 120000) return account;
+  if (!account.refresh_token) {
+    throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_EXPIRED");
+  }
+
+  return withLock("social-refresh:" + provider + ":" + userId, async () => {
+    const next = new URLSearchParams();
+    let tokenUrl = "";
+    let headers = { "Content-Type": "application/x-www-form-urlencoded" };
+    if (provider === "x") {
+      tokenUrl = "https://api.x.com/2/oauth2/token";
+      next.set("grant_type", "refresh_token");
+      next.set("refresh_token", account.refresh_token);
+      next.set("client_id", X_CLIENT_ID);
+      if (X_CLIENT_SECRET) {
+        headers.Authorization = "Basic " + Buffer.from(X_CLIENT_ID + ":" + X_CLIENT_SECRET).toString("base64");
+        next.delete("client_id");
+      }
+    } else if (provider === "google_business") {
+      tokenUrl = "https://oauth2.googleapis.com/token";
+      next.set("client_id", GOOGLE_BUSINESS_CLIENT_ID);
+      next.set("client_secret", GOOGLE_BUSINESS_CLIENT_SECRET);
+      next.set("grant_type", "refresh_token");
+      next.set("refresh_token", account.refresh_token);
+    } else if (provider === "bluesky") {
+      const refreshed = await socialFetchJson(
+        provider,
+        (account.instance_url || BLUESKY_PDS_URL) + "/xrpc/com.atproto.server.refreshSession",
+        { headers: { Authorization: "Bearer " + account.refresh_token } },
+        20000
+      );
+      const now = new Date().toISOString();
+      const payload = {
+        access_token: encryptSecret(refreshed.accessJwt),
+        refresh_token: encryptSecret(refreshed.refreshJwt),
+        access_expires_at: iso(Date.now() + 90 * 60 * 1000),
+        updated_at: now,
+      };
+      const { error: saveError } = await supabaseAdmin.from("social_accounts")
+        .update(payload).eq("user_id", userId).eq("provider", provider);
+      if (saveError) throw dbError("social_accounts refresh Bluesky", saveError);
+      return { ...account, ...payload, access_token: refreshed.accessJwt, refresh_token: refreshed.refreshJwt };
+    } else {
+      return account;
+    }
+
+    const result = await socialFetchJson(provider, tokenUrl, {
+      method: "POST",
+      headers,
+      body: next,
+    }, 20000);
+    if (!result.access_token) {
+      throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_REFRESH_FAILED");
+    }
+    const now = new Date().toISOString();
+    const update = {
+      access_token: encryptSecret(result.access_token),
+      access_expires_at: iso(Date.now() + (Number(result.expires_in) || 3600) * 1000),
+      updated_at: now,
+    };
+    if (result.refresh_token) update.refresh_token = encryptSecret(result.refresh_token);
+    const { error: saveError } = await supabaseAdmin.from("social_accounts")
+      .update(update).eq("user_id", userId).eq("provider", provider);
+    if (saveError) throw dbError("social_accounts refresh " + provider, saveError);
+    return {
+      ...account,
+      ...update,
+      access_token: result.access_token,
+      refresh_token: result.refresh_token || account.refresh_token,
+    };
+  });
+}
+
+async function saveSocialAccount(provider, userId, values) {
+  const now = new Date().toISOString();
+  const row = {
+    user_id: userId,
+    provider,
+    account_id: values.account_id || null,
+    display_name: values.display_name || null,
+    avatar_url: values.avatar_url || null,
+    access_token: encryptSecret(values.access_token),
+    refresh_token: values.refresh_token ? encryptSecret(values.refresh_token) : null,
+    access_expires_at: values.expires_in ? iso(Date.now() + Number(values.expires_in) * 1000) : null,
+    refresh_expires_at: values.refresh_expires_in ? iso(Date.now() + Number(values.refresh_expires_in) * 1000) : null,
+    client_id: values.client_id || null,
+    client_secret: values.client_secret ? encryptSecret(values.client_secret) : null,
+    instance_url: values.instance_url || null,
+    metadata: values.metadata || {},
+    updated_at: now,
+  };
+  const { error } = await supabaseAdmin.from("social_accounts").upsert(row, { onConflict: "user_id,provider" });
+  if (error) throw dbError("social_accounts upsert " + provider, error);
+}
+
+function normalizeMastodonInstance(value) {
+  const raw = String(value || "").trim();
+  if (!raw) throw new HttpError(400, "Enter your Mastodon server, for example mastodon.social.", "MASTODON_INSTANCE_REQUIRED");
+  let url;
+  try {
+    url = new URL(raw.includes("://") ? raw : "https://" + raw);
+  } catch {
+    throw new HttpError(400, "The Mastodon server address is invalid.", "MASTODON_INSTANCE_INVALID");
+  }
+  const host = url.hostname.toLowerCase();
+  const blocked = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+    host === "127.0.0.1" || host === "::1" || /^10\./.test(host) ||
+    /^192\.168\./.test(host) || /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+  if (url.protocol !== "https:" || blocked || !host.includes(".") || url.username || url.password || url.port || url.search || url.hash) {
+    throw new HttpError(400, "Use a public Mastodon server address with HTTPS.", "MASTODON_INSTANCE_INVALID");
+  }
+  return url.origin;
+}
+
+function socialRequireNoMedia(post, provider) {
+  if (Array.isArray(post.media) && post.media.length) {
+    throw new HttpError(
+      400,
+      SOCIAL_PROVIDER_LABELS[provider] + " publishing through this Stone connector currently supports text-only posts. Remove the attached media or publish it to a media-supported channel.",
+      "SOCIAL_TEXT_ONLY"
+    );
+  }
+  const text = String(post.content || "").trim();
+  if (!text) throw new HttpError(400, "Write some text before publishing to " + SOCIAL_PROVIDER_LABELS[provider] + ".", "SOCIAL_POST_EMPTY");
+  return text;
+}
+
+async function publishSocialPost(post) {
+  const provider = String(post.network || "");
+  if (!SOCIAL_MANAGED_PROVIDERS.includes(provider)) {
+    throw new HttpError(400, "Unsupported social provider.", "SOCIAL_PROVIDER_UNSUPPORTED");
+  }
+  const text = socialRequireNoMedia(post, provider);
+  const account = await getSocialAccount(provider, post.user_id);
+  if (!account?.access_token) throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_ACCOUNT_MISSING");
+  let result;
+
+  if (provider === "facebook") {
+    const pageId = account.account_id;
+    if (!pageId) throw reconnectError("Facebook Page", "FACEBOOK_PAGE_MISSING");
+    const body = new URLSearchParams({ message: text, access_token: account.access_token });
+    result = await socialFetchJson(provider, META_GRAPH_API + "/" + encodeURIComponent(pageId) + "/feed", {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
+    });
+    return String(result.id || "");
+  }
+
+  if (provider === "linkedin") {
+    if (text.length > 3000) throw new HttpError(400, "LinkedIn posts are limited to 3,000 characters.", "LINKEDIN_TEXT_TOO_LONG");
+    const version = LINKEDIN_API_VERSION;
+    result = await socialFetchJson(provider, "https://api.linkedin.com/rest/posts", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + account.access_token,
+        "Content-Type": "application/json",
+        "LinkedIn-Version": version,
+        "X-Restli-Protocol-Version": "2.0.0",
+      },
+      body: JSON.stringify({
+        author: "urn:li:person:" + account.account_id,
+        commentary: text,
+        visibility: "PUBLIC",
+        distribution: {
+          feedDistribution: "MAIN_FEED",
+          targetEntities: [],
+          thirdPartyDistributionChannels: [],
+        },
+        lifecycleState: "PUBLISHED",
+        isReshareDisabledByAuthor: false,
+      }),
+    });
+    const postId = result.id || result.value || null;
+    return postId ? String(postId).replace(/^urn:li:share:/, "") : "linkedin-post";
+  }
+
+  if (provider === "x") {
+    if (text.length > 280) throw new HttpError(400, "X posts are limited to 280 characters on this connector.", "X_TEXT_TOO_LONG");
+    result = await socialFetchJson(provider, "https://api.x.com/2/tweets", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + account.access_token, "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    return String(result.data?.id || "");
+  }
+
+  if (provider === "bluesky") {
+    if (text.length > 300) throw new HttpError(400, "Bluesky posts are limited to 300 characters.", "BLUESKY_TEXT_TOO_LONG");
+    const pds = account.instance_url || BLUESKY_PDS_URL;
+    result = await socialFetchJson(provider, pds + "/xrpc/com.atproto.repo.createRecord", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + account.access_token, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: account.account_id,
+        collection: "app.bsky.feed.post",
+        record: { "$type": "app.bsky.feed.post", text, createdAt: new Date().toISOString() },
+      }),
+    });
+    return String(result.uri || "");
+  }
+
+  if (provider === "mastodon") {
+    const base = account.instance_url;
+    if (!base) throw reconnectError("Mastodon", "MASTODON_INSTANCE_MISSING");
+    if (text.length > 500) throw new HttpError(400, "Mastodon text is limited to 500 characters on this connector.", "MASTODON_TEXT_TOO_LONG");
+    const body = new URLSearchParams({ status: text, visibility: "public" });
+    result = await socialFetchJson(provider, base + "/api/v1/statuses", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + account.access_token, "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+    });
+    return String(result.id || "");
+  }
+
+  if (provider === "google_business") {
+    if (text.length > 1500) throw new HttpError(400, "Google Business Profile post text is limited to 1,500 characters.", "GOOGLE_BUSINESS_TEXT_TOO_LONG");
+    const accountName = account.metadata?.account_name;
+    const locationName = account.metadata?.location_name;
+    if (!accountName || !locationName) throw reconnectError("Google Business Profile", "GOOGLE_BUSINESS_LOCATION_MISSING");
+    const parent = accountName + "/" + String(locationName).replace(/^\/+/, "");
+    result = await socialFetchJson(provider, "https://mybusiness.googleapis.com/v4/" + parent + "/localPosts", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + account.access_token, "Content-Type": "application/json" },
+      body: JSON.stringify({ languageCode: "fr", summary: text, topicType: "STANDARD" }),
+    });
+    return String(result.name || result.localPostId || "google-business-post");
+  }
+
+  throw new HttpError(400, "Unsupported social provider.", "SOCIAL_PROVIDER_UNSUPPORTED");
+}
+
+async function publishSocialScheduledPost(post) {
+  return withLock("social-post:" + post.id, async () => {
+    const { data: claimed, error: claimError } = await supabaseAdmin.from("scheduled_posts")
+      .update({ status: "publishing", last_error: null })
+      .eq("id", post.id).eq("status", "external").select("*").maybeSingle();
+    if (claimError) throw dbError("scheduled_posts claim " + post.network, claimError);
+    if (!claimed) return null;
+    try {
+      const externalId = await publishSocialPost(claimed);
+      const { error } = await supabaseAdmin.from("scheduled_posts").update({
+        status: "published",
+        external_id: externalId || null,
+        published_at: new Date().toISOString(),
+        last_error: null,
+      }).eq("id", claimed.id);
+      if (error) throw dbError("scheduled_posts mark " + post.network + " published", error);
+      return externalId;
+    } catch (error) {
+      await supabaseAdmin.from("scheduled_posts").update({
+        status: "failed",
+        last_error: String(error?.message || "Social publication failed").slice(0, 1000),
+      }).eq("id", claimed.id);
+      throw error;
+    }
+  });
+}
+
+async function socialAccountStatus(provider, userId) {
+  try {
+    const account = await getSocialAccount(provider, userId);
+    if (!account?.access_token) return { success: true, connected: false, account: null };
+    return {
+      success: true,
+      connected: true,
+      expires_at: account.access_expires_at || null,
+      account: {
+        display_name: account.display_name || null,
+        avatar_url: account.avatar_url || null,
+        account_id: account.account_id || null,
+      },
+    };
+  } catch (error) {
+    if (error?.code === "SOCIAL_TOKEN_EXPIRED" || error?.code === "SOCIAL_TOKEN_REFRESH_FAILED") {
+      return { success: true, connected: false, reconnect_required: true, account: null };
+    }
+    throw error;
+  }
+}
+
+async function beginSocialOAuth(provider, user, authorizeUrl, extras = {}) {
+  await assertChannelConnectionAllowed(user, provider);
+  if (!TOKEN_ENCRYPTION_KEY) {
+    throw new HttpError(503, "TOKEN_ENCRYPTION_KEY must be configured on Render before connecting social accounts.", "TOKEN_ENCRYPTION_REQUIRED");
+  }
+  const state = createOAuthState(provider, user.id);
+  await saveSocialOAuthState(provider, state, user.id, extras);
+  authorizeUrl.searchParams.set("state", state);
+  return authorizeUrl.toString();
+}
+
+function socialCallbackError(res, provider, error) {
+  console.error("[" + provider + ":callback]", String(error?.message || error).slice(0, 1000));
+  socialRedirect(res, provider, error?.message || String(error));
+}
+
+// Facebook Pages OAuth. Uses the Meta app credentials already created for Stone's Instagram integration.
+route("POST", "/api/facebook/auth/url", async ({ res, user }) => {
+  if (!FACEBOOK_ENABLED) throw new HttpError(503, "Set META_APP_ID, META_APP_SECRET and FACEBOOK_REDIRECT_URI on Render first.", "FACEBOOK_NOT_CONFIGURED");
+  const url = new URL("https://www.facebook.com/" + (env("META_GRAPH_API_VERSION") || "v27.0") + "/dialog/oauth");
+  url.search = new URLSearchParams({
+    client_id: META_APP_ID,
+    redirect_uri: FACEBOOK_REDIRECT_URI,
+    response_type: "code",
+    scope: "pages_show_list,pages_read_engagement,pages_manage_posts",
+  }).toString();
+  sendJson(res, 200, { success: true, url: await beginSocialOAuth("facebook", user, url) });
+}, { auth: true });
+
+route("GET", "/auth/facebook/callback", async ({ res, url }) => {
+  try {
+    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
+    const state = url.searchParams.get("state");
+    const stateInfo = extractOAuthState("facebook", state);
+    if (stateInfo.error) throw new Error("Facebook authorization state is invalid or expired.");
+    const pending = await consumeSocialOAuthState("facebook", state);
+    if (pending.user_id !== stateInfo.userId) throw new Error("Facebook authorization user mismatch.");
+    const code = url.searchParams.get("code");
+    if (!code) throw new Error("Facebook did not return an authorization code.");
+    const shortUrl = new URL(META_GRAPH_API + "/oauth/access_token");
+    shortUrl.search = new URLSearchParams({
+      client_id: META_APP_ID, client_secret: META_APP_SECRET,
+      redirect_uri: FACEBOOK_REDIRECT_URI, code,
+    }).toString();
+    const shortToken = await socialFetchJson("facebook", shortUrl.toString());
+    const longUrl = new URL(META_GRAPH_API + "/oauth/access_token");
+    longUrl.search = new URLSearchParams({
+      grant_type: "fb_exchange_token", client_id: META_APP_ID,
+      client_secret: META_APP_SECRET, fb_exchange_token: shortToken.access_token,
+    }).toString();
+    const longToken = await socialFetchJson("facebook", longUrl.toString());
+    const pagesUrl = new URL(META_GRAPH_API + "/me/accounts");
+    pagesUrl.search = new URLSearchParams({
+      fields: "id,name,access_token,picture.type(large)", limit: "100",
+      access_token: longToken.access_token || shortToken.access_token,
+    }).toString();
+    const pages = await socialFetchJson("facebook", pagesUrl.toString());
+    const page = (pages.data || []).find(item => item.id && item.access_token);
+    if (!page) throw new Error("No Facebook Page with publishing access was found. Give your Facebook user the CREATE_CONTENT task on a Page and approve the Page permissions in Meta.");
+    await saveSocialAccount("facebook", pending.user_id, {
+      account_id: String(page.id), display_name: page.name || "Facebook Page",
+      avatar_url: page.picture?.data?.url || null, access_token: page.access_token,
+      expires_in: Number(longToken.expires_in) || 60 * 86400,
+      metadata: { page_name: page.name || null },
+    });
+    socialRedirect(res, "facebook");
+  } catch (error) { socialCallbackError(res, "facebook", error); }
+});
+
+// LinkedIn member publishing (w_member_social). Organization publishing requires a separate LinkedIn approval.
+route("POST", "/api/linkedin/auth/url", async ({ res, user }) => {
+  if (!LINKEDIN_ENABLED) throw new HttpError(503, "Set LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET on Render first.", "LINKEDIN_NOT_CONFIGURED");
+  const url = new URL("https://www.linkedin.com/oauth/v2/authorization");
+  url.search = new URLSearchParams({
+    response_type: "code", client_id: LINKEDIN_CLIENT_ID,
+    redirect_uri: LINKEDIN_REDIRECT_URI, scope: "openid profile w_member_social",
+  }).toString();
+  sendJson(res, 200, { success: true, url: await beginSocialOAuth("linkedin", user, url) });
+}, { auth: true });
+
+route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
+  try {
+    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
+    const state = url.searchParams.get("state");
+    const info = extractOAuthState("linkedin", state);
+    if (info.error) throw new Error("LinkedIn authorization state is invalid or expired.");
+    const pending = await consumeSocialOAuthState("linkedin", state);
+    if (pending.user_id !== info.userId) throw new Error("LinkedIn authorization user mismatch.");
+    const code = url.searchParams.get("code");
+    if (!code) throw new Error("LinkedIn did not return an authorization code.");
+    const token = await socialFetchJson("linkedin", "https://www.linkedin.com/oauth/v2/accessToken", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code,
+        redirect_uri: LINKEDIN_REDIRECT_URI,
+        client_id: LINKEDIN_CLIENT_ID, client_secret: LINKEDIN_CLIENT_SECRET,
+      }),
+    });
+    const profile = await socialFetchJson("linkedin", "https://api.linkedin.com/v2/userinfo", {
+      headers: { Authorization: "Bearer " + token.access_token },
+    });
+    if (!profile.sub) throw new Error("LinkedIn did not return a member ID.");
+    await saveSocialAccount("linkedin", pending.user_id, {
+      account_id: String(profile.sub), display_name: profile.name || profile.email || "LinkedIn",
+      avatar_url: profile.picture || null, access_token: token.access_token,
+      refresh_token: token.refresh_token || null, expires_in: token.expires_in,
+      refresh_expires_in: token.refresh_token_expires_in,
+    });
+    socialRedirect(res, "linkedin");
+  } catch (error) { socialCallbackError(res, "linkedin", error); }
+});
+
+// X OAuth 2.0 requires PKCE. The verifier is held server-side and consumed once.
+route("POST", "/api/x/auth/url", async ({ res, user }) => {
+  if (!X_ENABLED) throw new HttpError(503, "Set X_CLIENT_ID and X_REDIRECT_URI on Render first.", "X_NOT_CONFIGURED");
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+  const url = new URL("https://x.com/i/oauth2/authorize");
+  url.search = new URLSearchParams({
+    response_type: "code", client_id: X_CLIENT_ID, redirect_uri: X_REDIRECT_URI,
+    scope: "tweet.read users.read tweet.write offline.access",
+    code_challenge: challenge, code_challenge_method: "S256",
+  }).toString();
+  sendJson(res, 200, { success: true, url: await beginSocialOAuth("x", user, url, { verifier }) });
+}, { auth: true });
+
+route("GET", "/auth/x/callback", async ({ res, url }) => {
+  try {
+    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
+    const state = url.searchParams.get("state");
+    const info = extractOAuthState("x", state);
+    if (info.error) throw new Error("X authorization state is invalid or expired.");
+    const pending = await consumeSocialOAuthState("x", state);
+    if (pending.user_id !== info.userId || !pending.verifier) throw new Error("X PKCE verification data is missing.");
+    const code = url.searchParams.get("code");
+    if (!code) throw new Error("X did not return an authorization code.");
+    const form = new URLSearchParams({
+      grant_type: "authorization_code", code, redirect_uri: X_REDIRECT_URI,
+      code_verifier: pending.verifier,
+    });
+    const headers = { "Content-Type": "application/x-www-form-urlencoded" };
+    if (X_CLIENT_SECRET) headers.Authorization = "Basic " + Buffer.from(X_CLIENT_ID + ":" + X_CLIENT_SECRET).toString("base64");
+    else form.set("client_id", X_CLIENT_ID);
+    const token = await socialFetchJson("x", "https://api.x.com/2/oauth2/token", { method: "POST", headers, body: form });
+    const profile = await socialFetchJson("x", "https://api.x.com/2/users/me?user.fields=name,username,profile_image_url", {
+      headers: { Authorization: "Bearer " + token.access_token },
+    });
+    if (!profile.data?.id) throw new Error("X did not return a user profile.");
+    await saveSocialAccount("x", pending.user_id, {
+      account_id: String(profile.data.id),
+      display_name: profile.data.username ? "@" + profile.data.username : profile.data.name,
+      avatar_url: profile.data.profile_image_url || null,
+      access_token: token.access_token, refresh_token: token.refresh_token || null,
+      expires_in: token.expires_in,
+    });
+    socialRedirect(res, "x");
+  } catch (error) { socialCallbackError(res, "x", error); }
+});
+
+// Mastodon is federated: each user supplies their public instance hostname.
+route("POST", "/api/mastodon/auth/url", async ({ res, user, req }) => {
+  const body = await readJsonBody(req);
+  const instance = normalizeMastodonInstance(body.instance);
+  const redirectUri = MASTODON_REDIRECT_URI;
+  const app = await socialFetchJson("mastodon", instance + "/api/v1/apps", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Stone",
+      redirect_uris: redirectUri,
+      scopes: "read:accounts write:statuses",
+      website: APP_URL,
+    }),
+  });
+  if (!app.client_id || !app.client_secret) throw new HttpError(502, "Mastodon did not return application credentials.", "MASTODON_APP_REGISTRATION_FAILED");
+  const url = new URL(instance + "/oauth/authorize");
+  url.search = new URLSearchParams({
+    response_type: "code", client_id: app.client_id, redirect_uri: redirectUri,
+    scope: "read:accounts write:statuses",
+  }).toString();
+  sendJson(res, 200, {
+    success: true,
+    url: await beginSocialOAuth("mastodon", user, url, {
+      instance_url: instance, client_id: app.client_id, client_secret: app.client_secret,
+    }),
+  });
+}, { auth: true });
+
+route("GET", "/auth/mastodon/callback", async ({ res, url }) => {
+  try {
+    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
+    const state = url.searchParams.get("state");
+    const info = extractOAuthState("mastodon", state);
+    if (info.error) throw new Error("Mastodon authorization state is invalid or expired.");
+    const pending = await consumeSocialOAuthState("mastodon", state);
+    if (pending.user_id !== info.userId || !pending.instance_url || !pending.client_id || !pending.client_secret) {
+      throw new Error("Mastodon instance authorization data is missing.");
+    }
+    const code = url.searchParams.get("code");
+    if (!code) throw new Error("Mastodon did not return an authorization code.");
+    const token = await socialFetchJson("mastodon", pending.instance_url + "/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code,
+        client_id: pending.client_id, client_secret: pending.client_secret,
+        redirect_uri: MASTODON_REDIRECT_URI, scope: "read:accounts write:statuses",
+      }),
+    });
+    const profile = await socialFetchJson("mastodon", pending.instance_url + "/api/v1/accounts/verify_credentials", {
+      headers: { Authorization: "Bearer " + token.access_token },
+    });
+    if (!profile.id) throw new Error("Mastodon did not return an account profile.");
+    await saveSocialAccount("mastodon", pending.user_id, {
+      account_id: String(profile.id),
+      display_name: profile.acct ? "@" + profile.acct : profile.username,
+      avatar_url: profile.avatar || null, access_token: token.access_token,
+      expires_in: token.expires_in || null, instance_url: pending.instance_url,
+      client_id: pending.client_id, client_secret: pending.client_secret,
+    });
+    socialRedirect(res, "mastodon");
+  } catch (error) { socialCallbackError(res, "mastodon", error); }
+});
+
+// Google Business Profile uses its own OAuth client and business.manage scope.
+route("POST", "/api/google-business/auth/url", async ({ res, user }) => {
+  if (!GOOGLE_BUSINESS_ENABLED) throw new HttpError(503, "Set GOOGLE_BUSINESS_CLIENT_ID and GOOGLE_BUSINESS_CLIENT_SECRET on Render first.", "GOOGLE_BUSINESS_NOT_CONFIGURED");
+  const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  url.search = new URLSearchParams({
+    client_id: GOOGLE_BUSINESS_CLIENT_ID, redirect_uri: GOOGLE_BUSINESS_REDIRECT_URI,
+    response_type: "code", scope: "https://www.googleapis.com/auth/business.manage",
+    access_type: "offline", prompt: "consent",
+  }).toString();
+  sendJson(res, 200, { success: true, url: await beginSocialOAuth("google_business", user, url) });
+}, { auth: true });
+
+route("GET", "/auth/google-business/callback", async ({ res, url }) => {
+  try {
+    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
+    const state = url.searchParams.get("state");
+    const info = extractOAuthState("google_business", state);
+    if (info.error) throw new Error("Google Business Profile authorization state is invalid or expired.");
+    const pending = await consumeSocialOAuthState("google_business", state);
+    if (pending.user_id !== info.userId) throw new Error("Google Business Profile authorization user mismatch.");
+    const code = url.searchParams.get("code");
+    if (!code) throw new Error("Google did not return an authorization code.");
+    const token = await socialFetchJson("google_business", "https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code, client_id: GOOGLE_BUSINESS_CLIENT_ID, client_secret: GOOGLE_BUSINESS_CLIENT_SECRET,
+        redirect_uri: GOOGLE_BUSINESS_REDIRECT_URI, grant_type: "authorization_code",
+      }),
+    });
+    const accounts = await socialFetchJson("google_business", "https://mybusinessaccountmanagement.googleapis.com/v1/accounts?pageSize=100", {
+      headers: { Authorization: "Bearer " + token.access_token },
+    });
+    const businessAccount = (accounts.accounts || []).find(item => item.name);
+    if (!businessAccount) throw new Error("No Google Business Profile account was found for this Google user.");
+    const locationsUrl = new URL("https://mybusinessbusinessinformation.googleapis.com/v1/" + businessAccount.name + "/locations");
+    locationsUrl.search = new URLSearchParams({ readMask: "name,title,storeCode,websiteUri", pageSize: "100" }).toString();
+    const locations = await socialFetchJson("google_business", locationsUrl.toString(), {
+      headers: { Authorization: "Bearer " + token.access_token },
+    });
+    const location = (locations.locations || []).find(item => item.name);
+    if (!location) throw new Error("No Google Business Profile location is accessible to this account.");
+    await saveSocialAccount("google_business", pending.user_id, {
+      account_id: String(location.name),
+      display_name: location.title || "Google Business Profile",
+      access_token: token.access_token, refresh_token: token.refresh_token || null,
+      expires_in: token.expires_in,
+      metadata: {
+        account_name: businessAccount.name,
+        location_name: location.name.replace(businessAccount.name + "/", ""),
+        location_title: location.title || null,
+      },
+    });
+    socialRedirect(res, "google_business");
+  } catch (error) { socialCallbackError(res, "google_business", error); }
+});
+
+// Bluesky uses an app password created by the account owner. It is sent once,
+// never stored; only the returned access/refresh JWTs are encrypted in Supabase.
+route("POST", "/api/bluesky/connect", async ({ res, user, req }) => {
+  await assertChannelConnectionAllowed(user, "bluesky");
+  if (!TOKEN_ENCRYPTION_KEY) throw new HttpError(503, "TOKEN_ENCRYPTION_KEY must be configured before connecting Bluesky.", "TOKEN_ENCRYPTION_REQUIRED");
+  const body = await readJsonBody(req);
+  const identifier = String(body.identifier || "").trim();
+  const appPassword = String(body.appPassword || "").trim();
+  if (!identifier || !appPassword || identifier.length > 320 || appPassword.length > 200) {
+    throw new HttpError(400, "Enter your Bluesky handle and an app password.", "BLUESKY_CREDENTIALS_REQUIRED");
+  }
+  const session = await socialFetchJson("bluesky", BLUESKY_PDS_URL + "/xrpc/com.atproto.server.createSession", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifier, password: appPassword }),
+  }, 20000);
+  if (!session.accessJwt || !session.refreshJwt || !session.did) {
+    throw new HttpError(502, "Bluesky did not return a complete session.", "BLUESKY_SESSION_FAILED");
+  }
+  await saveSocialAccount("bluesky", user.id, {
+    account_id: session.did, display_name: session.handle ? "@" + session.handle : identifier,
+    access_token: session.accessJwt, refresh_token: session.refreshJwt,
+    expires_in: 90 * 60, instance_url: BLUESKY_PDS_URL,
+  });
+  sendJson(res, 200, {
+    success: true, connected: true,
+    account: { display_name: session.handle ? "@" + session.handle : identifier, avatar_url: null, account_id: session.did },
+  });
+}, { auth: true });
+
+for (const provider of SOCIAL_MANAGED_PROVIDERS) {
+  route("GET", "/api/" + provider.replace("_", "-") + "/status", async ({ res, user }) => {
+    sendJson(res, 200, await socialAccountStatus(provider, user.id));
+  }, { auth: true });
+  route("DELETE", "/api/" + provider.replace("_", "-") + "/disconnect", async ({ res, user }) => {
+    const { error } = await supabaseAdmin.from("social_accounts").delete()
+      .eq("user_id", user.id).eq("provider", provider);
+    if (error) throw dbError("social_accounts.delete " + provider, error);
+    sendJson(res, 200, { success: true });
+  }, { auth: true });
+}
+
+// ============================================================
 // SERVER
 // ============================================================
 const providerGuards = [
