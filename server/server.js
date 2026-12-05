@@ -693,6 +693,65 @@ function threadsErrorMessage(data, fallback) {
   return String(title + base + suffix);
 }
 
+// Domaine de repli : Meta documente désormais graph.threads.com, l'ancien
+// graph.threads.net reste en service. On tente l'autre si le premier refuse.
+const THREADS_API_FALLBACK = THREADS_API.includes("graph.threads.net")
+  ? THREADS_API.replace("graph.threads.net", "graph.threads.com")
+  : THREADS_API.includes("graph.threads.com")
+  ? THREADS_API.replace("graph.threads.com", "graph.threads.net")
+  : null;
+
+// Conseil concret à ajouter aux erreurs Meta connues.
+function threadsHint(message) {
+  const m = String(message || "");
+  if (/API access blocked|5258005/i.test(m)) {
+    return " Meta bloque l'accès API de l'app : dans le tableau de bord Meta, vérifie qu'aucune restriction n'est signalée (Alertes / Qualité de l'app), que les permissions threads_basic et threads_content_publish sont actives, et, si l'app est en mode développement, que ton compte Threads est ajouté comme testeur et a accepté l'invitation (Threads > Paramètres > Compte > Autorisations du site web > Invitations).";
+  }
+  if (/1349245|not accepted the invite/i.test(m)) {
+    return " Accepte l'invitation testeur dans Threads > Paramètres > Compte > Autorisations du site web > Invitations, puis réessaie.";
+  }
+  if (/redirect_uri/i.test(m)) {
+    return " L'adresse de retour enregistrée dans Meta (cas d'usage Threads > Paramètres) doit être exactement THREADS_REDIRECT_URI.";
+  }
+  if (/used_authorization_code|4279030|expired_authorization_code/i.test(m)) {
+    return " Relance simplement la connexion depuis la page Channels.";
+  }
+  if (/\(code 190|access token|session has expired/i.test(m)) {
+    return " La connexion Threads a expiré : reconnecte le compte depuis la page Channels.";
+  }
+  if (/\(code (4|17|32|613)\b|rate limit|too many/i.test(m)) {
+    return " Limite de requêtes Threads atteinte : réessaie dans quelques minutes.";
+  }
+  return "";
+}
+
+// Échange un jeton court (1 h) contre un jeton longue durée (60 j). Essaie le
+// domaine configuré puis le domaine de repli. Renvoie null en cas d'échec.
+async function exchangeThreadsLongLivedToken(shortToken) {
+  let lastError = null;
+  for (const base of [THREADS_API, THREADS_API_FALLBACK].filter(Boolean)) {
+    const longUrl = new URL(base + "/access_token");
+    longUrl.search = new URLSearchParams({
+      grant_type: "th_exchange_token", client_secret: THREADS_APP_SECRET, access_token: shortToken,
+    }).toString();
+    try {
+      const result = await fetchJson(longUrl.toString(), {}, 20000);
+      if (result.response.ok && result.data?.access_token && Number(result.data?.expires_in)) {
+        return { token: result.data.access_token, expiresIn: Number(result.data.expires_in), error: null };
+      }
+      lastError = threadsErrorMessage(result.data, "Threads long-lived token exchange failed");
+      console.warn("[threads] long-lived exchange failed on", base, result.response.status, JSON.stringify(result.data || {}).slice(0, 500));
+    } catch (error) {
+      lastError = error?.message || "Threads long-lived token exchange failed";
+      console.warn("[threads] long-lived exchange error on", base, lastError);
+    }
+  }
+  return { token: null, expiresIn: 0, error: lastError };
+}
+
+// Durée de vie d'un jeton court Threads (1 h) quand Meta ne la donne pas.
+const THREADS_SHORT_TOKEN_TTL_S = 3600;
+
 
 // ============================================================
 // CONFIGURATION TAGS
@@ -5919,6 +5978,20 @@ async function createPost({ req, res, user }) {
   if (networks.length === 0) {
     throw new HttpError(400, "At least one network is required", "NO_NETWORK");
   }
+  if (networks.includes("threads") && data.scheduleMode !== "save_in_folder") {
+    // On refuse dès maintenant ce que Threads refuserait au moment de publier,
+    // avant d'enregistrer le post ou d'envoyer les fichiers.
+    const own = files.filter((f) => f.fieldname === "media_threads");
+    const threadsFiles = own.length ? own : files.filter((f) => f.fieldname === "media");
+    const threadsText = String((data.contents && typeof data.contents === "object" ? data.contents.threads : undefined) ?? data.content ?? "");
+    validateThreadsPostInput(threadsText, threadsFiles.map((f) => ({
+      mimeType: String(f.mimeType || "").toLowerCase(), size: f.buffer?.length || 0,
+    })));
+    const threadsAccount = await getThreadsAccount(userId, { refresh: false }).catch(() => null);
+    if (!threadsAccount?.account_id) {
+      throw new HttpError(409, "Threads is not connected. Connect it from the Channels page, then try again.", "THREADS_NOT_CONNECTED");
+    }
+  }
   const shared = await Promise.all(
     files.filter((f) => f.fieldname === "media").map((f) => uploadPostFile(userId, f))
   );
@@ -5965,6 +6038,14 @@ async function createPost({ req, res, user }) {
   if (error) throw dbError("scheduled_posts.insert", error);
   if (data.scheduleMode === "now") {
     for (const post of (inserted || []).filter((item) => item.network === "threads" && item.status === "external")) {
+      // Une vidéo peut demander jusqu'à 2 minutes de traitement chez Threads :
+      // on publie en arrière-plan pour ne pas dépasser le délai de la requête
+      // (la tâche périodique reprend le post s'il n'a pas pu partir).
+      if ((post.media || []).some((item) => item?.kind === "video")) {
+        void publishThreadsScheduledPost(post).catch((error) =>
+          console.warn("[threads] background publication failed:", post.id, error?.message || error));
+        continue;
+      }
       const externalId = await publishThreadsScheduledPost(post);
       if (externalId) {
         post.status = "published";
@@ -8312,12 +8393,39 @@ route("POST", "/api/dropbox/upload", async ({ req, res, user }) => {
 // ============================================================
 // INSTAGRAM ROUTES (Unified Login / Facebook Login for Business)
 // ============================================================
+const threadsUpgradeAttempts = new Map();
+
 async function getThreadsAccount(userId, { refresh = true } = {}) {
   let account = await selectTokenRow("threads_accounts", userId);
   if (!account?.access_token) return null;
   const expiresAt = new Date(account.access_expires_at || 0).getTime();
   if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() + 60_000) {
     throw reconnectError("Threads", "THREADS_TOKEN_EXPIRED");
+  }
+  // Jeton court gardé faute de mieux à la connexion : on retente l'échange
+  // longue durée (au plus une fois toutes les 5 minutes).
+  const issuedAtMs = new Date(account.access_issued_at || 0).getTime();
+  const isShortLived = Number.isFinite(issuedAtMs) && expiresAt - issuedAtMs <= 2 * 3600 * 1000;
+  if (refresh && isShortLived) {
+    const lastTry = threadsUpgradeAttempts.get(userId) || 0;
+    if (Date.now() - lastTry > 5 * 60 * 1000) {
+      threadsUpgradeAttempts.set(userId, Date.now());
+      const upgraded = await withLock("threads-token-upgrade:" + userId, async () => {
+        const long = await exchangeThreadsLongLivedToken(account.access_token);
+        if (!long.token) return null;
+        const now = new Date().toISOString();
+        const row = {
+          access_token: encryptSecret(long.token),
+          access_expires_at: iso(Date.now() + long.expiresIn * 1000),
+          access_issued_at: now, access_refreshed_at: now, last_error: null, updated_at: now,
+        };
+        const { error } = await supabaseAdmin.from("threads_accounts").update(row).eq("user_id", userId);
+        if (error) throw dbError("threads_accounts upgrade", error);
+        return { ...account, ...row, access_token: long.token };
+      });
+      if (upgraded) return upgraded;
+    }
+    return account;
   }
   if (!refresh || expiresAt > Date.now() + 7 * 86400000) return account;
   const issuedAt = new Date(account.access_issued_at || expiresAt - 60 * 86400000).getTime();
@@ -8387,7 +8495,7 @@ async function threadsApiRequest(path, { method = "GET", params = {}, token } = 
   return result.data;
 }
 
-async function waitForThreadsContainer(id, token) {
+async function waitForThreadsContainer(id, token, intervalMs = 4000) {
   const deadline = Date.now() + 120000;
   while (Date.now() < deadline) {
     const result = await threadsApiRequest("/" + encodeURIComponent(id), { token, params: { fields: "status,error_message" } });
@@ -8396,7 +8504,7 @@ async function waitForThreadsContainer(id, token) {
     if (status === "ERROR" || status === "EXPIRED") {
       throw new HttpError(502, result.error_message || "Threads media processing failed", "THREADS_MEDIA_PROCESSING_FAILED");
     }
-    await new Promise(resolve => setTimeout(resolve, 4000));
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
   throw new HttpError(504, "Threads media processing timed out", "THREADS_MEDIA_TIMEOUT");
 }
@@ -8418,15 +8526,42 @@ async function createThreadsContainer(account, text, item, token, carouselItem =
   if (carouselItem) params.is_carousel_item = true;
   const result = await threadsApiRequest("/" + encodeURIComponent(account.account_id) + "/threads", { method: "POST", token, params });
   if (!result?.id) throw new HttpError(502, "Threads did not return a media container", "THREADS_CONTAINER_FAILED");
-  if (item?.kind === "video") await waitForThreadsContainer(result.id, token);
+  // Meta conseille d'attendre que le conteneur soit traité avant de publier :
+  // vrai pour les vidéos, mais aussi pour les images (sinon « Media not ready »).
+  if (item) await waitForThreadsContainer(result.id, token, item.kind === "video" ? 4000 : 1500);
   return String(result.id);
+}
+
+// Règles de publication Threads (texte ≤ 500 caractères, 5 liens max,
+// 20 médias max, images JPEG/PNG ≤ 8 Mo, vidéos MP4/MOV ≤ 1 Go).
+const THREADS_IMAGE_TYPES = new Set(["image/jpeg", "image/jpg", "image/pjpeg", "image/png"]);
+const THREADS_VIDEO_TYPES = new Set(["video/mp4", "video/quicktime"]);
+const THREADS_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const THREADS_MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
+
+function validateThreadsPostInput(text, media) {
+  if (Array.from(text).length > 500) throw new HttpError(400, "Threads posts are limited to 500 characters.", "THREADS_TEXT_TOO_LONG");
+  const links = text.match(/https?:\/\/\S+/gi) || [];
+  if (links.length > 5) throw new HttpError(400, "Threads posts can contain at most 5 links.", "THREADS_TOO_MANY_LINKS");
+  if (!text.trim() && media.length === 0) throw new HttpError(400, "Threads posts need text or at least one image or video.", "THREADS_EMPTY_POST");
+  if (media.length > 20) throw new HttpError(400, "Threads supports up to 20 carousel items.", "THREADS_MEDIA_LIMIT");
+  for (const item of media) {
+    if (item.mimeType && !THREADS_IMAGE_TYPES.has(item.mimeType) && !THREADS_VIDEO_TYPES.has(item.mimeType)) {
+      throw new HttpError(400, "Threads only accepts JPEG or PNG images and MP4 or MOV videos.", "THREADS_MEDIA_FORMAT");
+    }
+    if (item.mimeType && THREADS_IMAGE_TYPES.has(item.mimeType) && item.size > THREADS_MAX_IMAGE_BYTES) {
+      throw new HttpError(400, "Threads images must be 8 MB or smaller.", "THREADS_IMAGE_TOO_LARGE");
+    }
+    if (item.mimeType && THREADS_VIDEO_TYPES.has(item.mimeType) && item.size > THREADS_MAX_VIDEO_BYTES) {
+      throw new HttpError(400, "Threads videos must be 1 GB or smaller.", "THREADS_VIDEO_TOO_LARGE");
+    }
+  }
 }
 
 async function publishThreadsPost(post) {
   const text = String(post.content || "");
-  if (Array.from(text).length > 500) throw new HttpError(400, "Threads posts are limited to 500 characters.", "THREADS_TEXT_TOO_LONG");
   const media = Array.isArray(post.media) ? post.media.filter(item => item?.url) : [];
-  if (media.length > 20) throw new HttpError(400, "Threads supports up to 20 carousel items.", "THREADS_MEDIA_LIMIT");
+  validateThreadsPostInput(text, media.map(() => ({ mimeType: "", size: 0 })));
   const account = await getThreadsAccount(post.user_id);
   if (!account?.account_id) throw reconnectError("Threads", "THREADS_ACCOUNT_MISSING");
   let creationId;
@@ -8491,7 +8626,7 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
   const oauthError = url.searchParams.get("error_description") || url.searchParams.get("error_message") || url.searchParams.get("error");
   if (oauthError) {
     console.error("[threads:callback] authorization error", url.searchParams.toString().slice(0, 500));
-    return redirectError("Autorisation Threads refusée : " + oauthError);
+    return redirectError("Autorisation Threads refusée : " + oauthError + threadsHint(oauthError));
   }
   const code = url.searchParams.get("code");
   if (!code || code.length > 2048) return redirectError("missing_code");
@@ -8510,32 +8645,32 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
       }, 20000);
       if (!tokenResponse.response.ok || !tokenResponse.data?.access_token) {
         console.error("[threads:callback] token exchange failed", tokenResponse.response.status, JSON.stringify(tokenResponse.data || {}).slice(0, 1000));
-        const hint = threadsConfigWarnings.length ? " " + threadsConfigWarnings.join(" ") : "";
-        throw new HttpError(400, "Échange du code Threads refusé : " + threadsErrorMessage(tokenResponse.data, "Threads token exchange failed") + hint, "THREADS_TOKEN_EXCHANGE_FAILED");
+        const reason = threadsErrorMessage(tokenResponse.data, "Threads token exchange failed");
+        const hint = threadsConfigWarnings.length ? " " + threadsConfigWarnings.join(" ") : threadsHint(reason);
+        throw new HttpError(400, "Échange du code Threads refusé : " + reason + hint, "THREADS_TOKEN_EXCHANGE_FAILED");
       }
-      const longUrl = new URL(THREADS_API + "/access_token");
-      longUrl.search = new URLSearchParams({
-        grant_type: "th_exchange_token", client_secret: THREADS_APP_SECRET,
-        access_token: tokenResponse.data.access_token,
-      }).toString();
-      const longResult = await fetchJson(longUrl.toString(), {}, 20000);
-      if (!longResult.response.ok || !longResult.data?.access_token || !Number(longResult.data?.expires_in)) {
-        console.error("[threads:callback] long-lived exchange failed", longResult.response.status, JSON.stringify(longResult.data || {}).slice(0, 1000));
-        throw new HttpError(502, "Jeton Threads longue durée refusé : " + threadsErrorMessage(longResult.data, "Threads long-lived token exchange failed. Please reconnect."), "THREADS_LONG_TOKEN_EXCHANGE_FAILED");
-      }
-      const token = longResult.data.access_token;
+      // Si Meta refuse le jeton longue durée, on garde le jeton court (1 h) :
+      // la connexion fonctionne tout de suite et getThreadsAccount retente
+      // l'échange à chaque utilisation tant que le jeton court est valide.
+      const shortToken = tokenResponse.data.access_token;
+      const long = await exchangeThreadsLongLivedToken(shortToken);
+      const token = long.token || shortToken;
+      const expiresIn = long.token ? long.expiresIn : (Number(tokenResponse.data.expires_in) || THREADS_SHORT_TOKEN_TTL_S);
+      const longError = long.token ? null : "Jeton Threads longue durée refusé : " + long.error;
+      if (longError) console.warn("[threads:callback]", longError);
       let profile;
       try {
         profile = await threadsApiRequest("/me", { token, params: { fields: "id,username,threads_profile_picture_url" } });
       } catch (error) {
-        throw new HttpError(502, "Lecture du profil Threads impossible : " + (error?.message || "erreur inconnue"), "THREADS_PROFILE_FAILED");
+        const reason = longError ? longError + " — puis profil illisible : " + (error?.message || "erreur inconnue") : "Lecture du profil Threads impossible : " + (error?.message || "erreur inconnue");
+        throw new HttpError(502, reason + threadsHint(reason), "THREADS_PROFILE_FAILED");
       }
       if (!profile?.id) throw new HttpError(502, "Unable to read Threads profile", "THREADS_PROFILE_FAILED");
       const now = new Date().toISOString();
       const { error } = await supabaseAdmin.from("threads_accounts").upsert({
         user_id: userId, access_token: encryptSecret(token),
-        access_expires_at: iso(Date.now() + Number(longResult.data.expires_in) * 1000),
-        access_issued_at: now, access_refreshed_at: null, last_error: null,
+        access_expires_at: iso(Date.now() + expiresIn * 1000),
+        access_issued_at: now, access_refreshed_at: null, last_error: longError ? longError.slice(0, 500) : null,
         account_id: String(profile.id), display_name: profile.username || null,
         avatar_url: profile.threads_profile_picture_url || null, updated_at: now,
       }, { onConflict: "user_id" });
@@ -8570,14 +8705,22 @@ route("GET", "/api/threads/status", async ({ res, user }) => {
     const account = await getThreadsAccount(user.id);
     let connected = Boolean(account?.access_token && account?.account_id);
     if (connected) {
-      const profile = await threadsApiRequest("/me", {
-        token: account.access_token,
-        params: { fields: "id" },
-      });
-      connected = String(profile?.id || "") === String(account.account_id);
+      try {
+        const profile = await threadsApiRequest("/me", {
+          token: account.access_token,
+          params: { fields: "id" },
+        });
+        connected = String(profile?.id || "") === String(account.account_id);
+      } catch (error) {
+        // Panne passagère ou limite de requêtes chez Threads : on ne déclare pas
+        // le compte déconnecté pour autant (sinon il « clignote » dans l'UI).
+        if (!(error?.code === "THREADS_API_ERROR" && (error.status === 429 || error.status >= 500)) && error?.code !== "UPSTREAM_TIMEOUT") throw error;
+        console.warn("[threads:status] transient check failure:", error?.message || error);
+      }
     }
     sendJson(res, 200, {
       success: true, connected, expires_at: connected ? account.access_expires_at : null,
+      warning: connected && account.last_error ? String(account.last_error) : null,
       reconnect_required: !connected && Boolean(account),
       account: connected ? { display_name: account.display_name || null, avatar_url: account.avatar_url || null, account_id: account.account_id || null } : null,
     });
