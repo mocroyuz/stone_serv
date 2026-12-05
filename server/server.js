@@ -664,6 +664,34 @@ const THREADS_API = String(env("THREADS_API_BASE") || "https://graph.threads.net
 const THREADS_GRAPH_API = THREADS_API + "/" + (env("THREADS_API_VERSION") || "v1.0").replace(/^\/+|\/+$/g, "");
 const threadsEnabled = Boolean(THREADS_APP_ID && THREADS_APP_SECRET && THREADS_REDIRECT_URI);
 
+/* Additional social publishing providers. Credentials are supplied as Render
+ * environment variables; end-user tokens are stored encrypted in Supabase. */
+const META_GRAPH_API = `https://graph.facebook.com/${env("META_GRAPH_API_VERSION") || "v27.0"}`;
+const FACEBOOK_REDIRECT_URI = env("FACEBOOK_REDIRECT_URI") || `${APP_URL}/auth/facebook/callback`;
+const FACEBOOK_ENABLED = Boolean(META_APP_ID && META_APP_SECRET && FACEBOOK_REDIRECT_URI);
+
+const LINKEDIN_CLIENT_ID = env("LINKEDIN_CLIENT_ID");
+const LINKEDIN_CLIENT_SECRET = env("LINKEDIN_CLIENT_SECRET");
+const LINKEDIN_REDIRECT_URI = env("LINKEDIN_REDIRECT_URI") || `${APP_URL}/auth/linkedin/callback`;
+const LINKEDIN_API_VERSION = env("LINKEDIN_API_VERSION") || "202609";
+const LINKEDIN_ENABLED = Boolean(LINKEDIN_CLIENT_ID && LINKEDIN_CLIENT_SECRET && LINKEDIN_REDIRECT_URI);
+
+const X_CLIENT_ID = env("X_CLIENT_ID");
+const X_CLIENT_SECRET = env("X_CLIENT_SECRET");
+const X_REDIRECT_URI = env("X_REDIRECT_URI") || `${APP_URL}/auth/x/callback`;
+const X_ENABLED = Boolean(X_CLIENT_ID && X_REDIRECT_URI);
+
+const GOOGLE_BUSINESS_CLIENT_ID = env("GOOGLE_BUSINESS_CLIENT_ID") || env("GOOGLE_DRIVE_CLIENT_ID") || env("YOUTUBE_CLIENT_ID");
+const GOOGLE_BUSINESS_CLIENT_SECRET = env("GOOGLE_BUSINESS_CLIENT_SECRET") || env("GOOGLE_DRIVE_CLIENT_SECRET") || env("YOUTUBE_CLIENT_SECRET");
+const GOOGLE_BUSINESS_REDIRECT_URI = env("GOOGLE_BUSINESS_REDIRECT_URI") || `${APP_URL}/auth/google-business/callback`;
+const GOOGLE_BUSINESS_ENABLED = Boolean(GOOGLE_BUSINESS_CLIENT_ID && GOOGLE_BUSINESS_CLIENT_SECRET && GOOGLE_BUSINESS_REDIRECT_URI);
+
+const MASTODON_REDIRECT_URI = env("MASTODON_REDIRECT_URI") || `${APP_URL}/auth/mastodon/callback`;
+const MASTODON_ENABLED = Boolean(MASTODON_REDIRECT_URI);
+const BLUESKY_PDS_URL = String(env("BLUESKY_PDS_URL") || "https://bsky.social").replace(/\/+$/, "");
+const SOCIAL_MANAGED_PROVIDERS = ["facebook", "linkedin", "x", "bluesky", "mastodon", "google_business"];
+
+
 // Erreur la plus fréquente avec Threads : utiliser l'App ID « principal » de
 // l'app Meta au lieu du « Threads App ID » (Cas d'usage > Threads > Paramètres).
 // Meta répond alors « Invalid parameter » à l'échange du code.
