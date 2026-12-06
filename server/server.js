@@ -9337,7 +9337,7 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
 
     if (provider === "linkedin") {
       if (!LINKEDIN_CLIENT_ID || !LINKEDIN_CLIENT_SECRET) {
-        throw reconnectError("LinkedIn", "SOCIAL_TOKEN_REFRESH_UNAVAILABLE");
+        throw reconnectError("LinkedIn", "SOCIAL_TOKEN_REFRESH_FAILED");
       }
       tokenUrl = "https://www.linkedin.com/oauth/v2/accessToken";
       next.set("grant_type", "refresh_token");
