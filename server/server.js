@@ -9288,31 +9288,63 @@ async function consumeSocialOAuthState(provider, state) {
 }
 
 async function getSocialAccount(provider, userId, { refresh = true } = {}) {
-  const { data, error } = await supabaseAdmin
-    .from("social_accounts")
-    .select("*")
-    .eq("user_id", userId)
-    .eq("provider", provider)
-    .maybeSingle();
-  if (error) throw dbError("social_accounts.select", error);
-  if (!data?.access_token) return null;
-  let account = {
-    ...data,
-    access_token: decryptSecret(data.access_token),
-    refresh_token: decryptSecret(data.refresh_token),
-    client_secret: decryptSecret(data.client_secret),
+  const load = async () => {
+    const { data, error } = await supabaseAdmin
+      .from("social_accounts")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("provider", provider)
+      .maybeSingle();
+    if (error) throw dbError("social_accounts.select", error);
+    if (!data?.access_token) return null;
+    return {
+      ...data,
+      access_token: decryptSecret(data.access_token),
+      refresh_token: decryptSecret(data.refresh_token),
+      client_secret: decryptSecret(data.client_secret),
+    };
   };
-  const expiresAt = account.access_expires_at ? new Date(account.access_expires_at).getTime() : Infinity;
+
+  let account = await load();
+  if (!account?.access_token) return null;
+
+  const expiresAt = account.access_expires_at
+    ? new Date(account.access_expires_at).getTime()
+    : Infinity;
   if (!refresh || expiresAt > Date.now() + 120000) return account;
-  if (!account.refresh_token) {
-    throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_EXPIRED");
-  }
 
   return withLock("social-refresh:" + provider + ":" + userId, async () => {
+    // Reload inside the lock: another request may already have rotated the
+    // refresh token while this request was waiting.
+    account = await load();
+    if (!account?.access_token) return null;
+
+    const currentExpiry = account.access_expires_at
+      ? new Date(account.access_expires_at).getTime()
+      : Infinity;
+    if (currentExpiry > Date.now() + 120000) return account;
+
+    const refreshExpiry = account.refresh_expires_at
+      ? new Date(account.refresh_expires_at).getTime()
+      : Infinity;
+    if (!account.refresh_token || refreshExpiry <= Date.now() + 120000) {
+      throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_EXPIRED");
+    }
+
     const next = new URLSearchParams();
     let tokenUrl = "";
-    let headers = { "Content-Type": "application/x-www-form-urlencoded" };
-    if (provider === "x") {
+    const headers = { "Content-Type": "application/x-www-form-urlencoded" };
+
+    if (provider === "linkedin") {
+      if (!LINKEDIN_CLIENT_ID || !LINKEDIN_CLIENT_SECRET) {
+        throw reconnectError("LinkedIn", "SOCIAL_TOKEN_REFRESH_UNAVAILABLE");
+      }
+      tokenUrl = "https://www.linkedin.com/oauth/v2/accessToken";
+      next.set("grant_type", "refresh_token");
+      next.set("refresh_token", account.refresh_token);
+      next.set("client_id", LINKEDIN_CLIENT_ID);
+      next.set("client_secret", LINKEDIN_CLIENT_SECRET);
+    } else if (provider === "x") {
       tokenUrl = "https://api.x.com/2/oauth2/token";
       next.set("grant_type", "refresh_token");
       next.set("refresh_token", account.refresh_token);
@@ -9328,6 +9360,9 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
         { headers: { Authorization: "Bearer " + account.refresh_token } },
         20000
       );
+      if (!refreshed?.accessJwt || !refreshed?.refreshJwt) {
+        throw reconnectError("Bluesky", "SOCIAL_TOKEN_REFRESH_FAILED");
+      }
       const now = new Date().toISOString();
       const payload = {
         access_token: encryptSecret(refreshed.accessJwt),
@@ -9338,38 +9373,70 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
       const { error: saveError } = await supabaseAdmin.from("social_accounts")
         .update(payload).eq("user_id", userId).eq("provider", provider);
       if (saveError) throw dbError("social_accounts refresh Bluesky", saveError);
-      return { ...account, ...payload, access_token: refreshed.accessJwt, refresh_token: refreshed.refreshJwt };
+      return {
+        ...account,
+        ...payload,
+        access_token: refreshed.accessJwt,
+        refresh_token: refreshed.refreshJwt,
+      };
     } else {
-      return account;
+      // Providers without a refresh grant must go through OAuth again. Never
+      // return an expired token as if it were usable.
+      throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_EXPIRED");
     }
 
-    const result = await socialFetchJson(provider, tokenUrl, {
-      method: "POST",
-      headers,
-      body: next,
-    }, 20000);
-    if (!result.access_token) {
+    let refreshed;
+    try {
+      refreshed = await socialFetchJson(provider, tokenUrl, {
+        method: "POST",
+        headers,
+        body: next,
+      }, 20000);
+    } catch (error) {
+      const status = Number(error?.status || error?.upstreamStatus || 0);
+      const detail = String(error?.code || "") + " " + String(error?.message || "");
+      if (
+        status === 400 ||
+        status === 401 ||
+        /invalid_grant|invalid_request|invalid.*refresh|refresh.*(invalid|expired|revoked)/i.test(detail)
+      ) {
+        throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_REFRESH_FAILED");
+      }
+      throw error;
+    }
+
+    if (!refreshed?.access_token) {
       throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_TOKEN_REFRESH_FAILED");
     }
-    const now = new Date().toISOString();
+
+    const nowMs = Date.now();
     const update = {
-      access_token: encryptSecret(result.access_token),
-      access_expires_at: iso(Date.now() + (Number(result.expires_in) || 3600) * 1000),
-      updated_at: now,
+      access_token: encryptSecret(refreshed.access_token),
+      access_expires_at: iso(nowMs + (Number(refreshed.expires_in) || 3600) * 1000),
+      updated_at: new Date(nowMs).toISOString(),
     };
-    if (result.refresh_token) update.refresh_token = encryptSecret(result.refresh_token);
+    if (refreshed.refresh_token) {
+      update.refresh_token = encryptSecret(refreshed.refresh_token);
+    }
+    if (refreshed.refresh_token_expires_in !== undefined) {
+      const refreshTtl = Number(refreshed.refresh_token_expires_in);
+      update.refresh_expires_at = Number.isFinite(refreshTtl) && refreshTtl > 0
+        ? iso(nowMs + refreshTtl * 1000)
+        : null;
+    }
+
     const { error: saveError } = await supabaseAdmin.from("social_accounts")
       .update(update).eq("user_id", userId).eq("provider", provider);
     if (saveError) throw dbError("social_accounts refresh " + provider, saveError);
+
     return {
       ...account,
       ...update,
-      access_token: result.access_token,
-      refresh_token: result.refresh_token || account.refresh_token,
+      access_token: refreshed.access_token,
+      refresh_token: refreshed.refresh_token || account.refresh_token,
     };
   });
 }
-
 async function saveSocialAccount(provider, userId, values) {
   const now = new Date().toISOString();
   const row = {
