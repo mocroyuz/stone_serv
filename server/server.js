@@ -9752,7 +9752,7 @@ route("GET", "/auth/x/callback", async ({ res, url }) => {
 
 // Mastodon is federated: each user supplies their public instance hostname.
 route("POST", "/api/mastodon/auth/url", async ({ res, user, req }) => {
-  const body = await readJsonBody(req);
+  const body = await getJsonBody(req);
   const instance = normalizeMastodonInstance(body.instance);
   const redirectUri = MASTODON_REDIRECT_URI;
   const app = await socialFetchJson("mastodon", instance + "/api/v1/apps", {
@@ -9877,7 +9877,7 @@ route("GET", "/auth/google-business/callback", async ({ res, url }) => {
 route("POST", "/api/bluesky/connect", async ({ res, user, req }) => {
   await assertChannelConnectionAllowed(user, "bluesky");
   if (!TOKEN_ENCRYPTION_KEY) throw new HttpError(503, "TOKEN_ENCRYPTION_KEY must be configured before connecting Bluesky.", "TOKEN_ENCRYPTION_REQUIRED");
-  const body = await readJsonBody(req);
+  const body = await getJsonBody(req);
   const identifier = String(body.identifier || "").trim();
   const appPassword = String(body.appPassword || "").trim();
   if (!identifier || !appPassword || identifier.length > 320 || appPassword.length > 200) {
