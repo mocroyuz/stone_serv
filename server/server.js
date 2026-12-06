@@ -681,15 +681,11 @@ const X_CLIENT_SECRET = env("X_CLIENT_SECRET");
 const X_REDIRECT_URI = env("X_REDIRECT_URI") || `${APP_URL}/auth/x/callback`;
 const X_ENABLED = Boolean(X_CLIENT_ID && X_REDIRECT_URI);
 
-const GOOGLE_BUSINESS_CLIENT_ID = env("GOOGLE_BUSINESS_CLIENT_ID") || env("GOOGLE_DRIVE_CLIENT_ID") || env("YOUTUBE_CLIENT_ID");
-const GOOGLE_BUSINESS_CLIENT_SECRET = env("GOOGLE_BUSINESS_CLIENT_SECRET") || env("GOOGLE_DRIVE_CLIENT_SECRET") || env("YOUTUBE_CLIENT_SECRET");
-const GOOGLE_BUSINESS_REDIRECT_URI = env("GOOGLE_BUSINESS_REDIRECT_URI") || `${APP_URL}/auth/google-business/callback`;
-const GOOGLE_BUSINESS_ENABLED = Boolean(GOOGLE_BUSINESS_CLIENT_ID && GOOGLE_BUSINESS_CLIENT_SECRET && GOOGLE_BUSINESS_REDIRECT_URI);
 
 const MASTODON_REDIRECT_URI = env("MASTODON_REDIRECT_URI") || `${APP_URL}/auth/mastodon/callback`;
 const MASTODON_ENABLED = Boolean(MASTODON_REDIRECT_URI);
 const BLUESKY_PDS_URL = String(env("BLUESKY_PDS_URL") || "https://bsky.social").replace(/\/+$/, "");
-const SOCIAL_MANAGED_PROVIDERS = ["facebook", "linkedin", "x", "bluesky", "mastodon", "google_business"];
+const SOCIAL_MANAGED_PROVIDERS = ["facebook", "linkedin", "x", "bluesky", "mastodon"];
 
 
 // Erreur la plus fréquente avec Threads : utiliser l'App ID « principal » de
@@ -2566,7 +2562,6 @@ const CHANNEL_ACCOUNT_TABLES = {
   x: "social_accounts",
   bluesky: "social_accounts",
   mastodon: "social_accounts",
-  google_business: "social_accounts",
 };
 
 async function assertChannelConnectionAllowed(user, provider) {
@@ -6178,7 +6173,6 @@ async function publishDueScheduledPosts() {
   const { error } = await supabaseAdmin.from("scheduled_posts")
     .update({ status: "published", published_at: nowIso })
     .in("status", ["scheduled", "external"])
-    .not("network", "in", "(threads,facebook,linkedin,x,bluesky,mastodon,google_business)")
     .lte("scheduled_at", nowIso);
   if (error) console.warn("[posts] status refresh failed:", error.message);
 }
@@ -9218,7 +9212,6 @@ const SOCIAL_PROVIDER_LABELS = {
   x: "X",
   bluesky: "Bluesky",
   mastodon: "Mastodon",
-  google_business: "Google Business Profile",
 };
 
 function socialRedirect(res, provider, error) {
@@ -9328,12 +9321,6 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
         headers.Authorization = "Basic " + Buffer.from(X_CLIENT_ID + ":" + X_CLIENT_SECRET).toString("base64");
         next.delete("client_id");
       }
-    } else if (provider === "google_business") {
-      tokenUrl = "https://oauth2.googleapis.com/token";
-      next.set("client_id", GOOGLE_BUSINESS_CLIENT_ID);
-      next.set("client_secret", GOOGLE_BUSINESS_CLIENT_SECRET);
-      next.set("grant_type", "refresh_token");
-      next.set("refresh_token", account.refresh_token);
     } else if (provider === "bluesky") {
       const refreshed = await socialFetchJson(
         provider,
@@ -9524,19 +9511,6 @@ async function publishSocialPost(post) {
     return String(result.id || "");
   }
 
-  if (provider === "google_business") {
-    if (text.length > 1500) throw new HttpError(400, "Google Business Profile post text is limited to 1,500 characters.", "GOOGLE_BUSINESS_TEXT_TOO_LONG");
-    const accountName = account.metadata?.account_name;
-    const locationName = account.metadata?.location_name;
-    if (!accountName || !locationName) throw reconnectError("Google Business Profile", "GOOGLE_BUSINESS_LOCATION_MISSING");
-    const parent = accountName + "/" + String(locationName).replace(/^\/+/, "");
-    result = await socialFetchJson(provider, "https://mybusiness.googleapis.com/v4/" + parent + "/localPosts", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + account.access_token, "Content-Type": "application/json" },
-      body: JSON.stringify({ languageCode: "fr", summary: text, topicType: "STANDARD" }),
-    });
-    return String(result.name || result.localPostId || "google-business-post");
-  }
 
   throw new HttpError(400, "Unsupported social provider.", "SOCIAL_PROVIDER_UNSUPPORTED");
 }
@@ -9839,63 +9813,6 @@ route("GET", "/auth/mastodon/callback", async ({ res, url }) => {
     });
     socialRedirect(res, "mastodon");
   } catch (error) { socialCallbackError(res, "mastodon", error); }
-});
-
-// Google Business Profile uses its own OAuth client and business.manage scope.
-route("POST", "/api/google-business/auth/url", async ({ res, user }) => {
-  if (!GOOGLE_BUSINESS_ENABLED) throw new HttpError(503, "Set GOOGLE_BUSINESS_CLIENT_ID and GOOGLE_BUSINESS_CLIENT_SECRET on Render first.", "GOOGLE_BUSINESS_NOT_CONFIGURED");
-  const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-  url.search = new URLSearchParams({
-    client_id: GOOGLE_BUSINESS_CLIENT_ID, redirect_uri: GOOGLE_BUSINESS_REDIRECT_URI,
-    response_type: "code", scope: "https://www.googleapis.com/auth/business.manage",
-    access_type: "offline", prompt: "consent",
-  }).toString();
-  sendJson(res, 200, { success: true, url: await beginSocialOAuth("google_business", user, url) });
-}, { auth: true });
-
-route("GET", "/auth/google-business/callback", async ({ res, url }) => {
-  try {
-    if (url.searchParams.get("error")) throw new Error(url.searchParams.get("error_description") || url.searchParams.get("error"));
-    const state = url.searchParams.get("state");
-    const info = extractOAuthState("google_business", state);
-    if (info.error) throw new Error("Google Business Profile authorization state is invalid or expired.");
-    const pending = await consumeSocialOAuthState("google_business", state);
-    if (pending.user_id !== info.userId) throw new Error("Google Business Profile authorization user mismatch.");
-    const code = url.searchParams.get("code");
-    if (!code) throw new Error("Google did not return an authorization code.");
-    const token = await socialFetchJson("google_business", "https://oauth2.googleapis.com/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        code, client_id: GOOGLE_BUSINESS_CLIENT_ID, client_secret: GOOGLE_BUSINESS_CLIENT_SECRET,
-        redirect_uri: GOOGLE_BUSINESS_REDIRECT_URI, grant_type: "authorization_code",
-      }),
-    });
-    const accounts = await socialFetchJson("google_business", "https://mybusinessaccountmanagement.googleapis.com/v1/accounts?pageSize=100", {
-      headers: { Authorization: "Bearer " + token.access_token },
-    });
-    const businessAccount = (accounts.accounts || []).find(item => item.name);
-    if (!businessAccount) throw new Error("No Google Business Profile account was found for this Google user.");
-    const locationsUrl = new URL("https://mybusinessbusinessinformation.googleapis.com/v1/" + businessAccount.name + "/locations");
-    locationsUrl.search = new URLSearchParams({ readMask: "name,title,storeCode,websiteUri", pageSize: "100" }).toString();
-    const locations = await socialFetchJson("google_business", locationsUrl.toString(), {
-      headers: { Authorization: "Bearer " + token.access_token },
-    });
-    const location = (locations.locations || []).find(item => item.name);
-    if (!location) throw new Error("No Google Business Profile location is accessible to this account.");
-    await saveSocialAccount("google_business", pending.user_id, {
-      account_id: String(location.name),
-      display_name: location.title || "Google Business Profile",
-      access_token: token.access_token, refresh_token: token.refresh_token || null,
-      expires_in: token.expires_in,
-      metadata: {
-        account_name: businessAccount.name,
-        location_name: location.name.replace(businessAccount.name + "/", ""),
-        location_title: location.title || null,
-      },
-    });
-    socialRedirect(res, "google_business");
-  } catch (error) { socialCallbackError(res, "google_business", error); }
 });
 
 // Bluesky uses an app password created by the account owner. It is sent once,
