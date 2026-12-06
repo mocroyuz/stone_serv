@@ -9607,6 +9607,47 @@ async function socialAccountStatus(provider, userId) {
     const account = await getSocialAccount(provider, userId);
     if (!account?.access_token) return { success: true, connected: false, account: null };
 
+    // Validate LinkedIn against the live member profile. Tokens can be revoked
+    // before their recorded expiry; relying only on the timestamp leaves Stone
+    // showing a stale "connected" badge until the next publication fails.
+    if (provider === "linkedin") {
+      let profile;
+      try {
+        profile = await socialFetchJson("linkedin", "https://api.linkedin.com/v2/userinfo", {
+          headers: { Authorization: "Bearer " + account.access_token },
+        }, 15000);
+      } catch (profileError) {
+        // LinkedIn 401/403 responses are normalized to 400 by upstreamStatus().
+        // Other failures (timeouts, rate limits, 5xx) are transient and must not
+        // erase a valid stored connection.
+        if (
+          [400, 401, 403].includes(Number(profileError?.status)) ||
+          /invalid_token|token.*(expired|revoked)|unauthorized/i.test(String(profileError?.message || ""))
+        ) {
+          return { success: true, connected: false, reconnect_required: true, account: null };
+        }
+        throw profileError;
+      }
+
+      if (!profile?.sub || String(profile.sub) !== String(account.account_id)) {
+        return { success: true, connected: false, reconnect_required: true, account: null };
+      }
+
+      const patch = {};
+      if (profile.name && profile.name !== account.display_name) {
+        patch.display_name = profile.name;
+      }
+      if (profile.picture && profile.picture !== account.avatar_url) {
+        patch.avatar_url = profile.picture;
+      }
+      if (Object.keys(patch).length) {
+        const { error: updateError } = await supabaseAdmin.from("social_accounts")
+          .update(patch).eq("user_id", userId).eq("provider", provider);
+        if (updateError) throw dbError("social_accounts LinkedIn profile update", updateError);
+        Object.assign(account, patch);
+      }
+    }
+
     // Bluesky profile pictures are not included in createSession; fetch the
     // public actor profile and persist its avatar for the Channels cache.
     if (provider === "bluesky" && !account.avatar_url && account.account_id) {
