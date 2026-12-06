@@ -9572,6 +9572,32 @@ async function socialAccountStatus(provider, userId) {
   try {
     const account = await getSocialAccount(provider, userId);
     if (!account?.access_token) return { success: true, connected: false, account: null };
+
+    // Bluesky profile pictures are not included in createSession; fetch the
+    // public actor profile and persist its avatar for the Channels cache.
+    if (provider === "bluesky" && !account.avatar_url && account.account_id) {
+      try {
+        const profileUrl = new URL((account.instance_url || BLUESKY_PDS_URL) + "/xrpc/app.bsky.actor.getProfile");
+        profileUrl.searchParams.set("actor", account.account_id);
+        const profile = await socialFetchJson(provider, profileUrl.toString(), {
+          headers: { Authorization: "Bearer " + account.access_token },
+        }, 15000);
+        const avatarUrl = typeof profile.avatar === "string" ? profile.avatar : null;
+        const displayName = profile.handle ? "@" + profile.handle : account.display_name;
+        if (avatarUrl || displayName !== account.display_name) {
+          const patch = {};
+          if (avatarUrl) patch.avatar_url = avatarUrl;
+          if (displayName) patch.display_name = displayName;
+          const { error: updateError } = await supabaseAdmin.from("social_accounts")
+            .update(patch).eq("user_id", userId).eq("provider", provider);
+          if (updateError) throw dbError("social_accounts Bluesky profile update", updateError);
+          Object.assign(account, patch);
+        }
+      } catch (profileError) {
+        console.warn("[bluesky] profile avatar lookup failed:", profileError?.message || profileError);
+      }
+    }
+
     return {
       success: true,
       connected: true,
@@ -9890,14 +9916,26 @@ route("POST", "/api/bluesky/connect", async ({ res, user, req }) => {
   if (!session.accessJwt || !session.refreshJwt || !session.did) {
     throw new HttpError(502, "Bluesky did not return a complete session.", "BLUESKY_SESSION_FAILED");
   }
+  let profile = null;
+  try {
+    const profileUrl = new URL(BLUESKY_PDS_URL + "/xrpc/app.bsky.actor.getProfile");
+    profileUrl.searchParams.set("actor", session.did);
+    profile = await socialFetchJson("bluesky", profileUrl.toString(), {
+      headers: { Authorization: "Bearer " + session.accessJwt },
+    }, 15000);
+  } catch (profileError) {
+    console.warn("[bluesky] profile lookup failed during connect:", profileError?.message || profileError);
+  }
+  const avatarUrl = typeof profile?.avatar === "string" ? profile.avatar : null;
+  const displayName = profile?.handle ? "@" + profile.handle : (session.handle ? "@" + session.handle : identifier);
   await saveSocialAccount("bluesky", user.id, {
-    account_id: session.did, display_name: session.handle ? "@" + session.handle : identifier,
+    account_id: session.did, display_name: displayName, avatar_url: avatarUrl,
     access_token: session.accessJwt, refresh_token: session.refreshJwt,
     expires_in: 90 * 60, instance_url: BLUESKY_PDS_URL,
   });
   sendJson(res, 200, {
     success: true, connected: true,
-    account: { display_name: session.handle ? "@" + session.handle : identifier, avatar_url: null, account_id: session.did },
+    account: { display_name: displayName, avatar_url: avatarUrl, account_id: session.did },
   });
 }, { auth: true });
 
