@@ -6515,11 +6515,11 @@ async function publishDueScheduledPosts() {
   const nowIso = new Date().toISOString();
   const refreshBefore = iso(Date.now() + 7 * 86400000);
   const { data: expiringAccounts, error: expiryError } = await supabaseAdmin
-    .from("threads_accounts").select("user_id")
+    .from("threads_accounts").select("user_id,workspace_id")
     .lte("access_expires_at", refreshBefore).gt("access_expires_at", nowIso).limit(100);
   if (expiryError) console.warn("[threads] token refresh scan failed:", expiryError.message);
   else for (const row of expiringAccounts || []) {
-    try { await getThreadsAccount(row.user_id); }
+    try { await workspaceRequestContext.run({ userId: row.user_id, workspaceId: row.workspace_id }, () => getThreadsAccount(row.user_id)); }
     catch (error) { console.warn("[threads] background token refresh failed:", row.user_id, error?.message || error); }
   }
   const { data: dueThreads, error: threadsError } = await supabaseAdmin
@@ -6527,7 +6527,7 @@ async function publishDueScheduledPosts() {
     .eq("status", "external").lte("scheduled_at", nowIso).order("scheduled_at").limit(20);
   if (threadsError) console.warn("[threads] scheduled query failed:", threadsError.message);
   else for (const post of dueThreads || []) {
-    try { await publishThreadsScheduledPost(post); }
+    try { await workspaceRequestContext.run({ userId: post.user_id, workspaceId: post.workspace_id }, () => publishThreadsScheduledPost(post)); }
     catch (error) { console.warn("[threads] scheduled publication failed:", post.id, error?.message || error); }
   }
   const { data: dueSocial, error: socialError } = await supabaseAdmin
@@ -8724,7 +8724,7 @@ route("DELETE", "/api/dropbox/disconnect", async ({ res, user }) => {
     const { error } = await supabaseAdmin
       .from("dropbox_accounts")
       .delete()
-      .eq("user_id", user.id);
+      .eq("workspace_id", user.workspace_id);
     if (error) throw error;
     dropboxProfileCheckedAt.delete(user.id);
   }
@@ -9558,7 +9558,7 @@ route(
     const { error } = await supabaseAdmin
       .from("instagram_accounts")
       .delete()
-      .eq("user_id", user.id);
+      .eq("workspace_id", user.workspace_id);
     if (error) throw dbError("instagram_accounts.delete", error);
     sendJson(res, 200, { success: true });
   },
