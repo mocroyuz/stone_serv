@@ -6416,7 +6416,6 @@ async function uploadPostFile(userId, file) {
 
 route("POST", "/api/posts", async (ctx) => {
   const { req, user } = ctx;
-  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterPosts, `posts:${user.id}`);
   const declared = Number(req.headers["content-length"] || 0);
   if (declared > MAX_POST_UPLOAD_TOTAL + 2 * 1024 * 1024) {
@@ -6473,6 +6472,14 @@ async function createPost({ req, res, user }) {
   for (const f of files) {
     if (f.fieldname === "media" || f.fieldname.startsWith("media_")) validatePostMedia(f);
   }
+  const workspaceId = await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"]);
+  user.workspace_id = workspaceId;
+  const requestContext = workspaceRequestContext.getStore();
+  if (requestContext) {
+    requestContext.userId = user.id;
+    requestContext.workspaceId = workspaceId;
+  }
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
   const external = Array.isArray(data.externalNetworks) ? data.externalNetworks : [];
   const networks = [...new Set([
     ...(Array.isArray(data.networks) ? data.networks : []),
@@ -10685,15 +10692,11 @@ const server = createServer(async (req, res) => {
         /^\/api\/(posts|tags|groups|saved-replies|ideas)(\/|$)/.test(pathname) ||
         /^\/api\/(tiktok|pinterest|youtube|google-drive|google-photos|canva|dropbox|instagram|threads|facebook|linkedin|x|bluesky|mastodon)(\/|$)/.test(pathname) ||
         /(?:oauth|connect|disconnect|social-account|channels?)/i.test(pathname);
-      const workspaceId = workspaceScopedRequest
-        ? await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"])
-        : null;
-      ctx.user = workspaceId ? { ...user, workspace_id: workspaceId } : user;
-      ctx.workspaceId = workspaceId;
+      ctx.user = user;
       ctx.token = token;
 
-      // Porte MFA : tant que le défi n'est pas passé, seules les routes qui
-      // servent à le passer (ou à lire l'état de la session) sont accessibles.
+      // MFA is checked before workspace lookups so an unverified session never
+      // reaches workspace data or its membership queries.
       if (!MFA_GATE_EXEMPT.has(`${req.method} ${pathname}`) && (await mfaGatePending(user, token))) {
         throw new HttpError(
           403,
@@ -10701,6 +10704,15 @@ const server = createServer(async (req, res) => {
           "MFA_REQUIRED"
         );
       }
+
+      // Uploads validate and reject oversized/unsupported media before resolving
+      // the active workspace, keeping the streaming safety limits independent.
+      const deferPostWorkspace = pathname === "/api/posts" && req.method === "POST";
+      const workspaceId = workspaceScopedRequest && !deferPostWorkspace
+        ? await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"])
+        : null;
+      if (workspaceId) ctx.user = { ...user, workspace_id: workspaceId };
+      ctx.workspaceId = workspaceId;
     }
 
     await workspaceRequestContext.run(
