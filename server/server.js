@@ -4804,24 +4804,28 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
       .from("workspace_invitations")
       .select("id,allowed_emails,invitee_emails,role,email")
       .eq("workspace_id", workspace.id)
-      .is("accepted_at", null)
       .gt("expires_at", new Date().toISOString());
     if (inviteError) throw dbError("workspace_invitations.list", inviteError);
+    const acceptedEmails = new Set(
+      acceptedMembers.map((member) => normalizeEmail(member.email)).filter(Boolean)
+    );
     const pendingMembers = (pendingInvites || []).flatMap((invite) => {
       const emails = Array.isArray(invite.invitee_emails) && invite.invitee_emails.length
         ? invite.invitee_emails
         : Array.isArray(invite.allowed_emails) && invite.allowed_emails.length
           ? invite.allowed_emails
           : invite.email ? [invite.email] : [];
-      return emails.map((email) => ({
-        id: "pending-" + invite.id + "-" + email,
-        invitation_id: invite.id,
-        name: email.split("@")[0].replace(/[._-]+/g, " "),
-        email,
-        avatar_url: null,
-        role: invite.role,
-        pending: true,
-      }));
+      return emails
+        .filter((email) => !acceptedEmails.has(normalizeEmail(email)))
+        .map((email) => ({
+          id: "pending-" + invite.id + "-" + email,
+          invitation_id: invite.id,
+          name: email.split("@")[0].replace(/[._-]+/g, " "),
+          email,
+          avatar_url: null,
+          role: invite.role,
+          pending: true,
+        }));
     });
     membersByWorkspace[workspace.id] = [...acceptedMembers, ...pendingMembers];
   }));
@@ -4988,8 +4992,10 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
     .eq("token_hash", sha256(token))
     .maybeSingle();
   if (error) throw dbError("workspace_invitations.lookup", error);
-  if (!invitation || invitation.accepted_at || new Date(invitation.expires_at).getTime() <= Date.now()) {
-    throw new HttpError(400, "This invitation is invalid, expired or already used.", "WORKSPACE_INVITATION_INVALID");
+  // A workspace invitation link is reusable by every authorized invitee.
+  // Membership uniqueness prevents the same account from being added twice.
+  if (!invitation || new Date(invitation.expires_at).getTime() <= Date.now()) {
+    throw new HttpError(400, "This invitation is invalid or expired.", "WORKSPACE_INVITATION_INVALID");
   }
   const allowedEmails = Array.isArray(invitation.allowed_emails)
     ? invitation.allowed_emails.map(normalizeEmail)
@@ -4997,16 +5003,6 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
   if (allowedEmails.length && !allowedEmails.includes(normalizeEmail(user.email))) {
     throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
   }
-  const { data: claimed, error: claimError } = await supabaseAdmin
-    .from("workspace_invitations")
-    .update({ accepted_at: new Date().toISOString() })
-    .eq("id", invitation.id)
-    .is("accepted_at", null)
-    .select("id")
-    .maybeSingle();
-  if (claimError) throw dbError("workspace_invitations.claim", claimError);
-  if (!claimed) throw new HttpError(400, "This invitation has already been used.", "WORKSPACE_INVITATION_INVALID");
-
   const { error: memberError } = await supabaseAdmin
     .from("workspace_members")
     .insert({
@@ -5016,7 +5012,6 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
       invited_by: invitation.invited_by,
     });
   if (memberError && memberError.code !== "23505") {
-    await supabaseAdmin.from("workspace_invitations").update({ accepted_at: null }).eq("id", invitation.id);
     throw dbError("workspace_members.accept", memberError);
   }
   sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: memberError?.code === "23505" ? "Existing member" : invitation.role });
