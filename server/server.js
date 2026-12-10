@@ -4751,7 +4751,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
       .eq("workspace_id", workspace.id)
       .order("joined_at", { ascending: true });
     if (memberError) throw dbError("workspace_members.list members", memberError);
-    membersByWorkspace[workspace.id] = await Promise.all((rows || []).map(async (member) => {
+    const acceptedMembers = await Promise.all((rows || []).map(async (member) => {
       const result = await supabaseAdmin.auth.admin.getUserById(member.user_id);
       const profile = result?.data?.user;
       const metadata = profile?.user_metadata || {};
@@ -4767,6 +4767,27 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
         joined_at: member.joined_at,
       };
     }));
+    const { data: pendingInvites, error: inviteError } = await supabaseAdmin
+      .from("workspace_invitations")
+      .select("id,allowed_emails,role,email")
+      .eq("workspace_id", workspace.id)
+      .is("accepted_at", null)
+      .gt("expires_at", new Date().toISOString());
+    if (inviteError) throw dbError("workspace_invitations.list", inviteError);
+    const pendingMembers = (pendingInvites || []).flatMap((invite) => {
+      const emails = Array.isArray(invite.allowed_emails) && invite.allowed_emails.length
+        ? invite.allowed_emails
+        : invite.email ? [invite.email] : [];
+      return emails.map((email) => ({
+        id: "pending-" + invite.id + "-" + email,
+        name: email.split("@")[0].replace(/[._-]+/g, " "),
+        email,
+        avatar_url: null,
+        role: invite.role,
+        pending: true,
+      }));
+    });
+    membersByWorkspace[workspace.id] = [...acceptedMembers, ...pendingMembers];
   }));
 
   const roleById = new Map((memberships || []).map((item) => [item.workspace_id, item.role]));
