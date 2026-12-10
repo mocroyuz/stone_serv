@@ -4863,7 +4863,24 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
     .insert({ name, kind: "shared", owner_id: user.id })
     .select("id,name,kind,owner_id")
     .single();
-  if (error) throw dbError("workspaces.shared create", error);
+  if (error) {
+    // A second tab/request may have created the shared workspace between the
+    // lookup and insert. The unique owner/kind index makes this safe to recover.
+    if (error.code === "23505") {
+      const { data: racedWorkspace, error: racedLookupError } = await supabaseAdmin
+        .from("workspaces")
+        .select("id,name,kind,owner_id")
+        .eq("owner_id", user.id)
+        .eq("kind", "shared")
+        .maybeSingle();
+      if (racedLookupError) throw dbError("workspaces.shared race lookup", racedLookupError);
+      if (racedWorkspace) {
+        sendJson(res, 200, { success: true, workspace: racedWorkspace, created: false });
+        return;
+      }
+    }
+    throw dbError("workspaces.shared create", error);
+  }
   const { error: memberError } = await supabaseAdmin
     .from("workspace_members")
     .insert({ workspace_id: workspace.id, user_id: user.id, role: "Owner" });
