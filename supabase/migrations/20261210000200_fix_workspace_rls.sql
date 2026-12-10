@@ -52,14 +52,14 @@ create policy workspace_members_can_read_workspaces
 drop policy if exists workspace_members_can_read_members on public.workspace_members;
 create policy workspace_members_can_read_members
   on public.workspace_members for select to authenticated
-  using (public.is_workspace_member(workspace_id, (select auth.uid())));
+  using ((select private.is_workspace_member(workspace_id)));
 
 drop policy if exists workspace_admins_can_read_invitations on public.workspace_invitations;
 create policy workspace_admins_can_read_invitations
   on public.workspace_invitations for select to authenticated
   using (
     invited_by = (select auth.uid())
-    or public.has_workspace_role(workspace_id, array['Owner', 'Admin'], (select auth.uid()))
+    or (select private.has_workspace_role(workspace_id, array['Owner', 'Admin']))
   );
 
 commit;
