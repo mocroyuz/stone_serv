@@ -9767,6 +9767,9 @@ route("POST", "/api/linkedin/auth/url", async ({ res, user }) => {
   url.search = new URLSearchParams({
     response_type: "code", client_id: LINKEDIN_CLIENT_ID,
     redirect_uri: LINKEDIN_REDIRECT_URI, scope: "openid profile w_member_social",
+    // Ask LinkedIn to authenticate the member again instead of silently
+    // reusing the browser's previously authenticated LinkedIn session.
+    prompt: "login",
   }).toString();
   sendJson(res, 200, { success: true, url: await beginSocialOAuth("linkedin", user, url) });
 }, { auth: true });
