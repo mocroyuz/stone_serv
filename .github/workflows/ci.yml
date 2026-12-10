@@ -23,7 +23,7 @@ jobs:
         run: node --check server/server.js
       - name: Install dependencies
         working-directory: server
-        run: npm ci
+        run: npm install --no-audit --no-fund
       - name: Run tests
         working-directory: server
         run: npm test
