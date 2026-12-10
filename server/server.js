@@ -6139,6 +6139,96 @@ route("DELETE", "/api/saved-replies", async ({ req, res, url, user }) => {
 }, { auth: true });
 
 // ============================================================
+// ROUTES — WORKSPACE IDEAS (CREATE)
+// ============================================================
+function parseWorkspaceIdea(body) {
+  const title = String(body.title || "").trim();
+  const description = String(body.description || "").slice(0, 10000);
+  const imageUrl = body.imageUrl == null ? null : String(body.imageUrl);
+  const groupId = String(body.groupId || "unassigned").slice(0, 80);
+  const tagIds = Array.isArray(body.tagIds)
+    ? [...new Set(body.tagIds.map((value) => String(value)).filter((value) => value.length <= 80))].slice(0, 100)
+    : [];
+  if (!title || title.length > 500) throw new HttpError(400, "Idea title must contain between 1 and 500 characters.", "IDEA_TITLE_INVALID");
+  if (imageUrl && imageUrl.length > 750000) throw new HttpError(413, "Idea image is too large. Choose a smaller image.", "IDEA_IMAGE_TOO_LARGE");
+  return { title, description, image_url: imageUrl, group_id: groupId, tag_ids: tagIds };
+}
+
+function formatWorkspaceIdea(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description || "",
+    imageUrl: row.image_url || undefined,
+    groupId: row.group_id || "unassigned",
+    tagIds: Array.isArray(row.tag_ids) ? row.tag_ids : [],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+route("GET", "/api/ideas", async ({ res, user }) => {
+  const { data, error } = await supabaseAdmin
+    .from("workspace_ideas")
+    .select("*")
+    .eq("workspace_id", user.workspace_id)
+    .order("created_at", { ascending: false });
+  if (error) throw dbError("workspace_ideas.list", error);
+  sendJson(res, 200, { success: true, ideas: (data || []).map(formatWorkspaceIdea) }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+route("POST", "/api/ideas", async ({ req, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
+  const body = await getJsonBody(req);
+  const idea = parseWorkspaceIdea(body);
+  const { data, error } = await supabaseAdmin
+    .from("workspace_ideas")
+    .insert({ ...idea, workspace_id: user.workspace_id, created_by: user.id })
+    .select("*")
+    .single();
+  if (error) throw dbError("workspace_ideas.create", error);
+  sendJson(res, 201, { success: true, idea: formatWorkspaceIdea(data) });
+}, { auth: true });
+
+route("PUT", "/api/ideas", async ({ req, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
+  const body = await getJsonBody(req);
+  const id = String(body.id || "");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+    throw new HttpError(400, "Invalid idea id.", "IDEA_ID_INVALID");
+  }
+  const idea = parseWorkspaceIdea(body);
+  const { data, error } = await supabaseAdmin
+    .from("workspace_ideas")
+    .update({ ...idea, updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("workspace_id", user.workspace_id)
+    .select("*")
+    .maybeSingle();
+  if (error) throw dbError("workspace_ideas.update", error);
+  if (!data) throw new HttpError(404, "Idea not found in this workspace.", "IDEA_NOT_FOUND");
+  sendJson(res, 200, { success: true, idea: formatWorkspaceIdea(data) });
+}, { auth: true });
+
+route("DELETE", "/api/ideas", async ({ url, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
+  const id = String(url.searchParams.get("id") || "");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+    throw new HttpError(400, "Invalid idea id.", "IDEA_ID_INVALID");
+  }
+  const { data, error } = await supabaseAdmin
+    .from("workspace_ideas")
+    .delete()
+    .eq("id", id)
+    .eq("workspace_id", user.workspace_id)
+    .select("id")
+    .maybeSingle();
+  if (error) throw dbError("workspace_ideas.delete", error);
+  if (!data) throw new HttpError(404, "Idea not found in this workspace.", "IDEA_NOT_FOUND");
+  sendJson(res, 200, { success: true });
+}, { auth: true });
+
+// ============================================================
 // ROUTES — SCHEDULED POSTS
 // ============================================================
 function sanitizePostExtension(fileName) {
