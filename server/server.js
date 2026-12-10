@@ -6201,6 +6201,33 @@ function parseWorkspaceIdea(body) {
   return { title, description, image_url: imageUrl, group_id: groupId, tag_ids: tagIds };
 }
 
+async function validateWorkspaceIdeaRelations(idea, workspaceId) {
+  if (idea.group_id !== "unassigned") {
+    const { data: group, error } = await supabaseAdmin
+      .from("groups")
+      .select("id")
+      .eq("id", idea.group_id)
+      .eq("workspace_id", workspaceId)
+      .maybeSingle();
+    if (error) throw dbError("workspace_ideas.group validation", error);
+    if (!group) throw new HttpError(400, "The selected group does not belong to this workspace.", "IDEA_GROUP_INVALID");
+  }
+  if (idea.tag_ids.length) {
+    if (idea.tag_ids.some((id) => !TAG_ID_PATTERN.test(id))) {
+      throw new HttpError(400, "One or more idea tags are invalid.", "IDEA_TAG_INVALID");
+    }
+    const { data: tags, error } = await supabaseAdmin
+      .from("tags")
+      .select("id")
+      .eq("workspace_id", workspaceId)
+      .in("id", idea.tag_ids);
+    if (error) throw dbError("workspace_ideas.tag validation", error);
+    if ((tags || []).length !== idea.tag_ids.length) {
+      throw new HttpError(400, "One or more selected tags do not belong to this workspace.", "IDEA_TAG_INVALID");
+    }
+  }
+}
+
 function formatWorkspaceIdea(row) {
   return {
     id: row.id,
@@ -6228,6 +6255,7 @@ route("POST", "/api/ideas", async ({ req, res, user }) => {
   await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   const body = await getJsonBody(req);
   const idea = parseWorkspaceIdea(body);
+  await validateWorkspaceIdeaRelations(idea, user.workspace_id);
   const row = { ...idea, workspace_id: user.workspace_id, created_by: user.id };
   const requestedId = String(body.id || "");
   if (requestedId) {
@@ -6253,6 +6281,7 @@ route("PUT", "/api/ideas", async ({ req, res, user }) => {
     throw new HttpError(400, "Invalid idea id.", "IDEA_ID_INVALID");
   }
   const idea = parseWorkspaceIdea(body);
+  await validateWorkspaceIdeaRelations(idea, user.workspace_id);
   const { data, error } = await supabaseAdmin
     .from("workspace_ideas")
     .update({ ...idea, updated_at: new Date().toISOString() })
