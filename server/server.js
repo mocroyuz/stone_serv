@@ -3057,7 +3057,7 @@ async function refreshTikTokProfile(userId, { force = false } = {}) {
       const { error } = await supabaseAdmin
         .from("tiktok_accounts")
         .update({ avatar_url: profile.avatar_url, display_name: displayName })
-        .eq("user_id", userId);
+        .eq("workspace_id", await workspaceIdForUser(userId));
       if (error) {
         tiktokProfileRetryAt.set(userId, now + TIKTOK_PROFILE_TRANSIENT_RETRY_MS);
         return { account, needsReconnect: false };
@@ -7257,7 +7257,7 @@ route("DELETE", "/api/tiktok/disconnect", async ({ res, user }) => {
         console.warn("TikTok revoke error:", revokeError.message);
       }
     }
-    const { error } = await supabaseAdmin.from("tiktok_accounts").delete().eq("user_id", user.id);
+    const { error } = await supabaseAdmin.from("tiktok_accounts").delete().eq("workspace_id", user.workspace_id);
     if (error) throw error;
     clearTikTokProfileThrottle(user.id);
   }
@@ -7463,6 +7463,7 @@ async function handleTikTokAuthorizationRemoved(payload, requestId) {
     .from("tiktok_accounts")
     .delete()
     .eq("open_id", openId)
+    .eq("workspace_id", await workspaceIdForUser(userId))
     .lte("updated_at", cutoff)
     .select("user_id");
   if (error) throw new Error("tiktok_accounts cleanup failed: " + error.message);
@@ -7617,7 +7618,7 @@ route("GET", "/api/pinterest/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/pinterest/disconnect", async ({ res, user }) => {
-  const { error } = await supabaseAdmin.from("pinterest_accounts").delete().eq("user_id", user.id);
+  const { error } = await supabaseAdmin.from("pinterest_accounts").delete().eq("workspace_id", user.workspace_id);
   if (error) throw error;
   sendJson(res, 200, { success: true });
 }, { auth: true });
@@ -7756,7 +7757,7 @@ route("DELETE", "/api/youtube/disconnect", async ({ res, user }) => {
         console.warn("YouTube revoke error:", revokeError.message);
       }
     }
-    const { error } = await supabaseAdmin.from("youtube_accounts").delete().eq("user_id", user.id);
+    const { error } = await supabaseAdmin.from("youtube_accounts").delete().eq("workspace_id", user.workspace_id);
     if (error) throw error;
   }
   sendJson(res, 200, { success: true });
@@ -8206,7 +8207,7 @@ route("DELETE", "/api/googledrive/disconnect", async ({ res, user }) => {
         console.warn("Google Drive revoke error:", revokeError.message);
       }
     }
-    const { error } = await supabaseAdmin.from("google_drive_accounts").delete().eq("user_id", user.id);
+    const { error } = await supabaseAdmin.from("google_drive_accounts").delete().eq("workspace_id", user.workspace_id);
     if (error) throw error;
   }
   sendJson(res, 200, { success: true });
@@ -8359,7 +8360,7 @@ route("DELETE", "/api/googlephotos/disconnect", async ({ res, user }) => {
         console.warn("Google Photos revoke error:", e.message);
       }
     }
-    const { error } = await supabaseAdmin.from("google_photos_accounts").delete().eq("user_id", user.id);
+    const { error } = await supabaseAdmin.from("google_photos_accounts").delete().eq("workspace_id", user.workspace_id);
     if (error) throw error;
   }
   sendJson(res, 200, { success: true });
@@ -8536,7 +8537,7 @@ route("DELETE", "/api/canva/disconnect", async ({ res, user }) => {
         console.warn("Canva revoke error:", revokeError.message);
       }
     }
-    const { error } = await supabaseAdmin.from("canva_accounts").delete().eq("user_id", user.id);
+    const { error } = await supabaseAdmin.from("canva_accounts").delete().eq("workspace_id", user.workspace_id);
     if (error) throw error;
   }
   sendJson(res, 200, { success: true });
@@ -8682,7 +8683,7 @@ async function refreshDropboxProfile(userId, account) {
     const { error } = await supabaseAdmin
       .from("dropbox_accounts")
       .update(update)
-      .eq("user_id", userId);
+      .eq("workspace_id", await workspaceIdForUser(userId));
     if (error) {
       console.warn("Dropbox profile update error:", error.message);
       return account;
@@ -8848,7 +8849,7 @@ async function getThreadsAccount(userId, { refresh = true } = {}) {
           access_expires_at: iso(Date.now() + long.expiresIn * 1000),
           access_issued_at: now, access_refreshed_at: now, last_error: null, updated_at: now,
         };
-        const { error } = await supabaseAdmin.from("threads_accounts").update(row).eq("user_id", userId);
+        const { error } = await supabaseAdmin.from("threads_accounts").update(row).eq("workspace_id", await workspaceIdForUser(userId));
         if (error) throw dbError("threads_accounts upgrade", error);
         return { ...account, ...row, access_token: long.token };
       });
@@ -8877,7 +8878,7 @@ async function getThreadsAccount(userId, { refresh = true } = {}) {
     const result = await fetchJson(refreshUrl.toString(), {}, 20000);
     if (!result.response.ok || !result.data?.access_token || !Number(result.data?.expires_in)) {
       const message = result.data?.error?.message || result.data?.error_message || "Threads token refresh failed";
-      await supabaseAdmin.from("threads_accounts").update({ last_error: String(message).slice(0, 500) }).eq("user_id", userId);
+      await supabaseAdmin.from("threads_accounts").update({ last_error: String(message).slice(0, 500) }).eq("workspace_id", await workspaceIdForUser(userId));
       if (expiry <= Date.now() + 86400000) throw reconnectError("Threads", "THREADS_TOKEN_REFRESH_FAILED");
       console.warn("[threads:refresh]", message);
       return latest;
@@ -8891,7 +8892,7 @@ async function getThreadsAccount(userId, { refresh = true } = {}) {
       last_error: null,
       updated_at: now,
     };
-    const { error } = await supabaseAdmin.from("threads_accounts").update(row).eq("user_id", userId);
+    const { error } = await supabaseAdmin.from("threads_accounts").update(row).eq("workspace_id", await workspaceIdForUser(userId));
     if (error) throw dbError("threads_accounts refresh", error);
     return { ...latest, ...row, access_token: result.data.access_token };
   });
@@ -9097,7 +9098,7 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
       if (!profile?.id) throw new HttpError(502, "Unable to read Threads profile", "THREADS_PROFILE_FAILED");
       const now = new Date().toISOString();
       const { error } = await supabaseAdmin.from("threads_accounts").upsert({
-        user_id: userId, access_token: encryptSecret(token),
+        user_id: userId, workspace_id: await workspaceIdForUser(userId), access_token: encryptSecret(token),
         access_expires_at: iso(Date.now() + expiresIn * 1000),
         access_issued_at: now, access_refreshed_at: null, last_error: longError ? longError.slice(0, 500) : null,
         account_id: String(profile.id), display_name: profile.username || null,
@@ -9115,7 +9116,7 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
     if (error?.code === "THREADS_TOKEN_EXCHANGE_FAILED" && /used_authorization_code|4279030/.test(String(error.message))) {
       try {
         const { data: row } = await supabaseAdmin.from("threads_accounts")
-          .select("updated_at, account_id").eq("user_id", userId).maybeSingle();
+          .select("updated_at, account_id").eq("workspace_id", await workspaceIdForUser(userId)).maybeSingle();
         const updatedAt = new Date(row?.updated_at || 0).getTime();
         if (row?.account_id && Date.now() - updatedAt < 10 * 60 * 1000) {
           return redirectTo(res, frontBase + "&threads=1");
@@ -9167,7 +9168,7 @@ route("DELETE", "/api/threads/disconnect", async ({ res, user }) => {
   // Threads Login does not document a token-revocation endpoint in its API
   // collection. Remove the local encrypted credential; the user can also
   // revoke the app from Threads account permissions.
-  const { error } = await supabaseAdmin.from("threads_accounts").delete().eq("user_id", user.id);
+  const { error } = await supabaseAdmin.from("threads_accounts").delete().eq("workspace_id", user.workspace_id);
   if (error) throw dbError("threads_accounts.delete", error);
   sendJson(res, 200, { success: true, revoked: false });
 }, { auth: true });
