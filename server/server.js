@@ -5750,6 +5750,7 @@ route("GET", "/api/tags", async ({ res, user }) => {
 }, { auth: true });
 
 route(["POST", "PUT"], "/api/tags", async ({ req, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterTags, `tags:${user.id}`);
   const body = await getJsonBody(req);
   const { name, color } = parseTagInput(body);
@@ -5819,6 +5820,7 @@ route(["POST", "PUT"], "/api/tags", async ({ req, res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/tags", async ({ req, res, url, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterTags, `tags:${user.id}`);
   let id = url.searchParams.get("id");
   if (!id) {
@@ -5908,6 +5910,7 @@ route("GET", "/api/groups", async ({ res, user }) => {
 }, { auth: true });
 
 route(["POST", "PUT"], "/api/groups", async ({ req, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterGroups, `groups:${user.id}`);
   const body = await getJsonBody(req);
   const { name, color } = parseGroupInput(body);
@@ -5980,6 +5983,7 @@ route(["POST", "PUT"], "/api/groups", async ({ req, res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/groups", async ({ req, res, url, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterGroups, `groups:${user.id}`);
   let id = url.searchParams.get("id");
   if (!id) {
@@ -6072,6 +6076,7 @@ route("GET", "/api/saved-replies", async ({ res, user }) => {
 }, { auth: true });
 
 route(["POST", "PUT"], "/api/saved-replies", async ({ req, res, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterSavedReplies, `saved-replies:${user.id}`);
   const body = await getJsonBody(req);
   const { name, content } = parseSavedReplyInput(body);
@@ -6137,6 +6142,7 @@ route(["POST", "PUT"], "/api/saved-replies", async ({ req, res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/saved-replies", async ({ req, res, url, user }) => {
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterSavedReplies, `saved-replies:${user.id}`);
   let id = url.searchParams.get("id");
   if (!id) {
@@ -6311,6 +6317,7 @@ async function uploadPostFile(userId, file) {
 
 route("POST", "/api/posts", async (ctx) => {
   const { req, user } = ctx;
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   enforce(limiterPosts, `posts:${user.id}`);
   const declared = Number(req.headers["content-length"] || 0);
   if (declared > MAX_POST_UPLOAD_TOTAL + 2 * 1024 * 1024) {
