@@ -55,6 +55,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createServer } from "node:http";
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -104,6 +105,10 @@ function env(name) {
 }
 
 const IS_PRODUCTION = env("NODE_ENV") === "production";
+
+// Request-local workspace scope, including OAuth callbacks.
+const workspaceRequestContext = new AsyncLocalStorage();
+
 
 // ============================================================
 // UTILITAIRES GÉNÉRIQUES
@@ -2752,10 +2757,16 @@ function hmac(value) {
 }
 
 function createOAuthState(provider, userId) {
-  const payload = `${provider}.${userId}.${Date.now() + 10 * 60 * 1000}.${crypto
-    .randomBytes(8)
-    .toString("hex")}`;
-  return Buffer.from(`${payload}.${hmac(payload)}`).toString("base64url");
+  const context = workspaceRequestContext.getStore();
+  const workspaceId = context?.userId === userId ? context.workspaceId || "" : "";
+  const payload = [
+    provider,
+    userId,
+    Date.now() + 10 * 60 * 1000,
+    crypto.randomBytes(8).toString("hex"),
+    workspaceId,
+  ].join(".");
+  return Buffer.from(payload + "." + hmac(payload)).toString("base64url");
 }
 
 function checkOAuthState(provider, state, userId) {
@@ -2800,11 +2811,16 @@ function extractOAuthState(provider, state) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return { error: "bad_signature" };
     }
-    const [stateProvider, stateUserId, expiresAt] = payload.split(".");
+    const [stateProvider, stateUserId, expiresAt, _nonce, workspaceId] = payload.split(".");
     if (stateProvider !== provider) return { error: "wrong_provider" };
     if (!(Number(expiresAt) > Date.now())) return { error: "expired" };
     if (!stateUserId) return { error: "missing_user" };
-    return { userId: stateUserId };
+    const context = workspaceRequestContext.getStore();
+    if (context) {
+      context.userId = stateUserId;
+      context.workspaceId = workspaceId || null;
+    }
+    return { userId: stateUserId, workspaceId: workspaceId || null };
   } catch {
     return { error: "malformed_state" };
   }
@@ -2826,13 +2842,20 @@ function assertValidOAuthCallback(provider, body, userId) {
 // ============================================================
 // TOKENS OAUTH — LECTURE / ÉCRITURE
 // ============================================================
+async function workspaceIdForUser(userId) {
+  const context = workspaceRequestContext.getStore();
+  if (context?.userId === userId && context.workspaceId) return context.workspaceId;
+  return personalWorkspaceId(userId);
+}
+
 async function selectTokenRow(table, userId) {
+  const workspaceId = await workspaceIdForUser(userId);
   const { data, error } = await supabaseAdmin
     .from(table)
     .select("*")
-    .eq("user_id", userId)
+    .eq("workspace_id", workspaceId)
     .maybeSingle();
-  if (error) throw dbError(`${table} select`, error);
+  if (error) throw dbError(table + " select", error);
   return decryptTokenRow(data);
 }
 
@@ -2846,12 +2869,13 @@ function isTokenFresh(account) {
 const isPast = (value) => new Date(value).getTime() <= Date.now();
 
 async function updateTokensIfUnchanged(table, userId, account, row) {
-  let query = supabaseAdmin.from(table).update(row).eq("user_id", userId);
+  const workspaceId = account.workspace_id || await workspaceIdForUser(userId);
+  let query = supabaseAdmin.from(table).update(row).eq("workspace_id", workspaceId);
   query = account.updated_at
     ? query.eq("updated_at", account.updated_at)
     : query.is("updated_at", null);
   const { data, error } = await query.select("user_id");
-  if (error) throw dbError(`${table} update`, error);
+  if (error) throw dbError(table + " update", error);
   return Array.isArray(data) && data.length > 0;
 }
 
@@ -10566,7 +10590,10 @@ const server = createServer(async (req, res) => {
       }
     }
 
-    await entry.handler(ctx);
+    await workspaceRequestContext.run(
+      { userId: ctx.user?.id || null, workspaceId: ctx.user?.workspace_id || null },
+      () => entry.handler(ctx)
+    );
   } catch (error) {
     if (error instanceof HttpError) {
       if (error.status >= 500) console.error(`[${requestId}] ${routeLabel}:`, error.message);
