@@ -6181,9 +6181,17 @@ route("POST", "/api/ideas", async ({ req, res, user }) => {
   await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   const body = await getJsonBody(req);
   const idea = parseWorkspaceIdea(body);
+  const row = { ...idea, workspace_id: user.workspace_id, created_by: user.id };
+  const requestedId = String(body.id || "");
+  if (requestedId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestedId)) {
+      throw new HttpError(400, "Invalid idea id.", "IDEA_ID_INVALID");
+    }
+    row.id = requestedId;
+  }
   const { data, error } = await supabaseAdmin
     .from("workspace_ideas")
-    .insert({ ...idea, workspace_id: user.workspace_id, created_by: user.id })
+    .insert(row)
     .select("*")
     .single();
   if (error) throw dbError("workspace_ideas.create", error);
