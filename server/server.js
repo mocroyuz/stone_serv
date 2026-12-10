@@ -10412,7 +10412,13 @@ const server = createServer(async (req, res) => {
         sendJson(res, 401, { success: false, error, code });
         return;
       }
-      ctx.user = user;
+      // Workspace selection is untrusted client input: resolve it through
+      // the membership table before exposing it to any authenticated route.
+      const workspaceId = pathname.startsWith("/api/workspaces")
+        ? null
+        : await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"]);
+      ctx.user = workspaceId ? { ...user, workspace_id: workspaceId } : user;
+      ctx.workspaceId = workspaceId;
       ctx.token = token;
 
       // Porte MFA : tant que le défi n'est pas passé, seules les routes qui
