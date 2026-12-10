@@ -23,8 +23,8 @@ drop policy if exists "own posts" on public.scheduled_posts;
 drop policy if exists workspace_members_can_access_posts on public.scheduled_posts;
 create policy workspace_members_can_access_posts
   on public.scheduled_posts for all to authenticated
-  using (public.is_workspace_member(workspace_id, (select auth.uid())))
-  with check (public.is_workspace_member(workspace_id, (select auth.uid())));
+  using ((select private.is_workspace_member(workspace_id)))
+  with check ((select private.is_workspace_member(workspace_id)));
 
 notify pgrst, 'reload schema';
 commit;
