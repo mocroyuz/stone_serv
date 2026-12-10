@@ -4681,6 +4681,222 @@ function route(methods, pathname, handler, { auth = false } = {}) {
 }
 
 // ============================================================
+// ROUTES — WORKSPACES
+// ============================================================
+async function workspaceMembership(workspaceId, userId) {
+  const { data, error } = await supabaseAdmin
+    .from("workspace_members")
+    .select("workspace_id,user_id,role")
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw dbError("workspace_members.lookup", error);
+  return data || null;
+}
+
+async function personalWorkspaceId(userId) {
+  const { data, error } = await supabaseAdmin
+    .from("workspaces")
+    .select("id")
+    .eq("owner_id", userId)
+    .eq("kind", "personal")
+    .maybeSingle();
+  if (error) throw dbError("workspaces.personal", error);
+  if (!data?.id) throw new HttpError(409, "Your personal workspace has not been initialized.", "PERSONAL_WORKSPACE_MISSING");
+  return data.id;
+}
+
+async function resolveWorkspaceIdForUser(userId, requestedId) {
+  if (typeof requestedId === "string" && requestedId.trim()) {
+    const membership = await workspaceMembership(requestedId.trim(), userId);
+    if (!membership) throw new HttpError(403, "You are not a member of this workspace.", "WORKSPACE_FORBIDDEN");
+    return membership.workspace_id;
+  }
+  return personalWorkspaceId(userId);
+}
+
+async function requireWorkspaceRole(workspaceId, userId, allowedRoles) {
+  const membership = await workspaceMembership(workspaceId, userId);
+  if (!membership) throw new HttpError(403, "You are not a member of this workspace.", "WORKSPACE_FORBIDDEN");
+  if (!allowedRoles.includes(membership.role)) {
+    throw new HttpError(403, "Your workspace role does not allow this action.", "WORKSPACE_ROLE_FORBIDDEN");
+  }
+  return membership;
+}
+
+route("GET", "/api/workspaces", async ({ res, user }) => {
+  const { data: memberships, error } = await supabaseAdmin
+    .from("workspace_members")
+    .select("workspace_id,role,joined_at")
+    .eq("user_id", user.id)
+    .order("joined_at", { ascending: true });
+  if (error) throw dbError("workspace_members.list", error);
+  const ids = (memberships || []).map((item) => item.workspace_id);
+  if (!ids.length) {
+    sendJson(res, 200, { success: true, workspaces: [] }, { "Cache-Control": "no-store" });
+    return;
+  }
+  const { data: workspaces, error: workspaceError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,name,kind,owner_id,created_at,updated_at")
+    .in("id", ids)
+    .order("created_at", { ascending: true });
+  if (workspaceError) throw dbError("workspaces.list", workspaceError);
+
+  const membersByWorkspace = {};
+  await Promise.all((workspaces || []).map(async (workspace) => {
+    const { data: rows, error: memberError } = await supabaseAdmin
+      .from("workspace_members")
+      .select("user_id,role,joined_at")
+      .eq("workspace_id", workspace.id)
+      .order("joined_at", { ascending: true });
+    if (memberError) throw dbError("workspace_members.list members", memberError);
+    membersByWorkspace[workspace.id] = await Promise.all((rows || []).map(async (member) => {
+      const result = await supabaseAdmin.auth.admin.getUserById(member.user_id);
+      const profile = result?.data?.user;
+      const metadata = profile?.user_metadata || {};
+      const name = [metadata.first_name, metadata.last_name].filter(Boolean).join(" ").trim()
+        || profile?.email?.split("@")[0]
+        || "Stone member";
+      return {
+        id: member.user_id,
+        name,
+        email: profile?.email || null,
+        avatar_url: metadata.custom_avatar_url || metadata.avatar_url || null,
+        role: member.role,
+        joined_at: member.joined_at,
+      };
+    }));
+  }));
+
+  const roleById = new Map((memberships || []).map((item) => [item.workspace_id, item.role]));
+  sendJson(res, 200, {
+    success: true,
+    workspaces: (workspaces || []).map((workspace) => ({
+      ...workspace,
+      role: roleById.get(workspace.id) || "Viewer",
+      members: membersByWorkspace[workspace.id] || [],
+    })),
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const requestedName = String(body.name || "").trim();
+  const name = (requestedName || (user.user_metadata?.first_name
+    ? user.user_metadata.first_name + "'s workspace"
+    : "Shared workspace")).slice(0, 80);
+  const { data: existing, error: existingError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,name,kind,owner_id")
+    .eq("owner_id", user.id)
+    .eq("kind", "shared")
+    .maybeSingle();
+  if (existingError) throw dbError("workspaces.shared lookup", existingError);
+  if (existing) {
+    sendJson(res, 200, { success: true, workspace: existing, created: false });
+    return;
+  }
+  const { data: workspace, error } = await supabaseAdmin
+    .from("workspaces")
+    .insert({ name, kind: "shared", owner_id: user.id })
+    .select("id,name,kind,owner_id")
+    .single();
+  if (error) throw dbError("workspaces.shared create", error);
+  const { error: memberError } = await supabaseAdmin
+    .from("workspace_members")
+    .insert({ workspace_id: workspace.id, user_id: user.id, role: "Owner" });
+  if (memberError) {
+    await supabaseAdmin.from("workspaces").delete().eq("id", workspace.id);
+    throw dbError("workspace_members.owner create", memberError);
+  }
+  sendJson(res, 201, { success: true, workspace: { ...workspace, role: "Owner", members: [] }, created: true });
+}, { auth: true });
+
+route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "");
+  const name = String(body.name || "").trim();
+  if (!workspaceId || name.length < 1 || name.length > 80) {
+    throw new HttpError(400, "A workspace and a name between 1 and 80 characters are required.");
+  }
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  const { data, error } = await supabaseAdmin
+    .from("workspaces")
+    .update({ name, updated_at: new Date().toISOString() })
+    .eq("id", workspaceId)
+    .select("id,name,kind,owner_id")
+    .single();
+  if (error) throw dbError("workspaces.rename", error);
+  sendJson(res, 200, { success: true, workspace: data });
+}, { auth: true });
+
+route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "");
+  const emails = Array.isArray(body.emails)
+    ? [...new Set(body.emails.map((value) => normalizeEmail(value)).filter((value) => EMAIL_REGEX.test(value)))].slice(0, 20)
+    : [];
+  const role = ["Admin", "Editor", "Viewer"].includes(body.role) ? body.role : "Editor";
+  if (!workspaceId || !emails.length) throw new HttpError(400, "A workspace and at least one valid email address are required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces").select("id,name").eq("id", workspaceId).single();
+  if (workspaceError || !workspace) throw dbError("workspaces.invitation lookup", workspaceError);
+  const invitations = [];
+  for (const email of emails) {
+    const token = crypto.randomBytes(32).toString("base64url");
+    const { data, error } = await supabaseAdmin
+      .from("workspace_invitations")
+      .insert({
+        workspace_id: workspaceId,
+        email,
+        role,
+        token_hash: sha256(token),
+        invited_by: user.id,
+        expires_at: iso(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      })
+      .select("id,email,role,expires_at")
+      .single();
+    if (error) throw dbError("workspace_invitations.create", error);
+    invitations.push({
+      ...data,
+      invite_url: APP_URL + "/#/invite?token=" + encodeURIComponent(token),
+    });
+  }
+  sendJson(res, 201, { success: true, workspace, invitations });
+}, { auth: true });
+
+route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const token = String(body.token || "").trim();
+  if (!token || token.length > 256) throw new HttpError(400, "A valid invitation token is required.");
+  const { data: invitation, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("id,workspace_id,email,role,expires_at,accepted_at")
+    .eq("token_hash", sha256(token))
+    .maybeSingle();
+  if (error) throw dbError("workspace_invitations.lookup", error);
+  if (!invitation || invitation.accepted_at || new Date(invitation.expires_at).getTime() <= Date.now()) {
+    throw new HttpError(400, "This invitation is invalid, expired or already used.", "WORKSPACE_INVITATION_INVALID");
+  }
+  if (invitation.email && normalizeEmail(invitation.email) !== normalizeEmail(user.email)) {
+    throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
+  }
+  const { error: memberError } = await supabaseAdmin
+    .from("workspace_members")
+    .upsert({ workspace_id: invitation.workspace_id, user_id: user.id, role: invitation.role, invited_by: null }, { onConflict: "workspace_id,user_id" });
+  if (memberError) throw dbError("workspace_members.accept", memberError);
+  const { error: acceptError } = await supabaseAdmin
+    .from("workspace_invitations")
+    .update({ accepted_at: new Date().toISOString() })
+    .eq("id", invitation.id)
+    .is("accepted_at", null);
+  if (acceptError) throw dbError("workspace_invitations.accept", acceptError);
+  sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: invitation.role });
+}, { auth: true });
+
+// ============================================================
 // ROUTES — HEALTH
 // ============================================================
 route("GET", "/api/health", ({ res }) => {
