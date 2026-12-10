@@ -9794,9 +9794,27 @@ route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
       headers: { Authorization: "Bearer " + token.access_token },
     });
     if (!profile.sub) throw new Error("LinkedIn did not return a member ID.");
+
+    // LinkedIn may omit the optional OIDC "picture" claim on a later
+    // authorization. Preserve the previously saved avatar instead of
+    // overwriting it with null during account re-connection.
+    const { data: previousLinkedInAccount, error: previousLinkedInAccountError } = await supabaseAdmin
+      .from("social_accounts")
+      .select("avatar_url")
+      .eq("user_id", pending.user_id)
+      .eq("provider", "linkedin")
+      .maybeSingle();
+    if (previousLinkedInAccountError) {
+      throw dbError("social_accounts LinkedIn avatar lookup", previousLinkedInAccountError);
+    }
+    const linkedinAvatarUrl =
+      (typeof profile.picture === "string" && profile.picture.trim())
+        ? profile.picture.trim()
+        : previousLinkedInAccount?.avatar_url || null;
+
     await saveSocialAccount("linkedin", pending.user_id, {
       account_id: String(profile.sub), display_name: profile.name || profile.email || "LinkedIn",
-      avatar_url: profile.picture || null, access_token: token.access_token,
+      avatar_url: linkedinAvatarUrl, access_token: token.access_token,
       refresh_token: token.refresh_token || null, expires_in: token.expires_in,
       refresh_expires_in: token.refresh_token_expires_in,
     });
