@@ -9465,6 +9465,7 @@ async function saveSocialOAuthState(provider, state, userId, extras = {}) {
     state_hash: sha256(state),
     provider,
     user_id: userId,
+    workspace_id: extras.workspace_id || await personalWorkspaceId(userId),
     verifier: extras.verifier ? encryptSecret(extras.verifier) : null,
     client_id: extras.client_id || null,
     client_secret: extras.client_secret ? encryptSecret(extras.client_secret) : null,
@@ -9496,12 +9497,13 @@ async function consumeSocialOAuthState(provider, state) {
   };
 }
 
-async function getSocialAccount(provider, userId, { refresh = true } = {}) {
+async function getSocialAccount(provider, userId, { refresh = true, workspaceId = null } = {}) {
+  const resolvedWorkspaceId = workspaceId || await personalWorkspaceId(userId);
   const load = async () => {
     const { data, error } = await supabaseAdmin
       .from("social_accounts")
       .select("*")
-      .eq("user_id", userId)
+      .eq("workspace_id", resolvedWorkspaceId)
       .eq("provider", provider)
       .maybeSingle();
     if (error) throw dbError("social_accounts.select", error);
@@ -9522,7 +9524,7 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
     : Infinity;
   if (!refresh || expiresAt > Date.now() + 120000) return account;
 
-  return withLock("social-refresh:" + provider + ":" + userId, async () => {
+  return withLock("social-refresh:" + provider + ":" + resolvedWorkspaceId, async () => {
     // Reload inside the lock: another request may already have rotated the
     // refresh token while this request was waiting.
     account = await load();
@@ -9580,7 +9582,7 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
         updated_at: now,
       };
       const { error: saveError } = await supabaseAdmin.from("social_accounts")
-        .update(payload).eq("user_id", userId).eq("provider", provider);
+        .update(payload).eq("workspace_id", resolvedWorkspaceId).eq("provider", provider);
       if (saveError) throw dbError("social_accounts refresh Bluesky", saveError);
       return {
         ...account,
@@ -9635,7 +9637,7 @@ async function getSocialAccount(provider, userId, { refresh = true } = {}) {
     }
 
     const { error: saveError } = await supabaseAdmin.from("social_accounts")
-      .update(update).eq("user_id", userId).eq("provider", provider);
+      .update(update).eq("workspace_id", resolvedWorkspaceId).eq("provider", provider);
     if (saveError) throw dbError("social_accounts refresh " + provider, saveError);
 
     return {
@@ -9650,6 +9652,7 @@ async function saveSocialAccount(provider, userId, values) {
   const now = new Date().toISOString();
   const row = {
     user_id: userId,
+    workspace_id: values.workspace_id || await personalWorkspaceId(userId),
     provider,
     account_id: values.account_id || null,
     display_name: values.display_name || null,
@@ -9664,7 +9667,7 @@ async function saveSocialAccount(provider, userId, values) {
     metadata: values.metadata || {},
     updated_at: now,
   };
-  const { error } = await supabaseAdmin.from("social_accounts").upsert(row, { onConflict: "user_id,provider" });
+  const { error } = await supabaseAdmin.from("social_accounts").upsert(row, { onConflict: "workspace_id,provider" });
   if (error) throw dbError("social_accounts upsert " + provider, error);
 }
 
@@ -9818,9 +9821,9 @@ async function publishSocialScheduledPost(post) {
   });
 }
 
-async function socialAccountStatus(provider, userId) {
+async function socialAccountStatus(provider, userId, workspaceId = null) {
   try {
-    const account = await getSocialAccount(provider, userId);
+    const account = await getSocialAccount(provider, userId, { workspaceId });
     if (!account?.access_token) return { success: true, connected: false, account: null };
 
     // Validate LinkedIn against the live member profile. Tokens can be revoked
@@ -9858,7 +9861,7 @@ async function socialAccountStatus(provider, userId) {
       }
       if (Object.keys(patch).length) {
         const { error: updateError } = await supabaseAdmin.from("social_accounts")
-          .update(patch).eq("user_id", userId).eq("provider", provider);
+          .update(patch).eq("workspace_id", account.workspace_id).eq("provider", provider);
         if (updateError) throw dbError("social_accounts LinkedIn profile update", updateError);
         Object.assign(account, patch);
       }
@@ -9880,7 +9883,7 @@ async function socialAccountStatus(provider, userId) {
           if (avatarUrl) patch.avatar_url = avatarUrl;
           if (displayName) patch.display_name = displayName;
           const { error: updateError } = await supabaseAdmin.from("social_accounts")
-            .update(patch).eq("user_id", userId).eq("provider", provider);
+            .update(patch).eq("workspace_id", account.workspace_id).eq("provider", provider);
           if (updateError) throw dbError("social_accounts Bluesky profile update", updateError);
           Object.assign(account, patch);
         }
@@ -9913,7 +9916,7 @@ async function beginSocialOAuth(provider, user, authorizeUrl, extras = {}) {
     throw new HttpError(503, "TOKEN_ENCRYPTION_KEY must be configured on Render before connecting social accounts.", "TOKEN_ENCRYPTION_REQUIRED");
   }
   const state = createOAuthState(provider, user.id);
-  await saveSocialOAuthState(provider, state, user.id, extras);
+  await saveSocialOAuthState(provider, state, user.id, { ...extras, workspace_id: user.workspace_id || extras.workspace_id });
   authorizeUrl.searchParams.set("state", state);
   return authorizeUrl.toString();
 }
@@ -10031,6 +10034,7 @@ route("GET", "/auth/facebook/callback", async ({ res, url }) => {
     const page = (pages.data || []).find(item => item.id && item.access_token);
     if (!page) throw new Error("No Facebook Page with publishing access was found. Give your Facebook user the CREATE_CONTENT task on a Page and approve the Page permissions in Meta.");
     await saveSocialAccount("facebook", pending.user_id, {
+      workspace_id: pending.workspace_id,
       account_id: String(page.id), display_name: page.name || "Facebook Page",
       avatar_url: page.picture?.data?.url || null, access_token: page.access_token,
       expires_in: Number(longToken.expires_in) || 60 * 86400,
@@ -10121,6 +10125,7 @@ route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
       linkedinProfilePicture || previousLinkedInAccount?.avatar_url || null;
 
     await saveSocialAccount("linkedin", pending.user_id, {
+      workspace_id: pending.workspace_id,
       account_id: String(profile.sub), display_name: profile.name || profile.email || "LinkedIn",
       avatar_url: linkedinAvatarUrl, access_token: token.access_token,
       refresh_token: token.refresh_token || null, expires_in: token.expires_in,
@@ -10167,6 +10172,7 @@ route("GET", "/auth/x/callback", async ({ res, url }) => {
     });
     if (!profile.data?.id) throw new Error("X did not return a user profile.");
     await saveSocialAccount("x", pending.user_id, {
+      workspace_id: pending.workspace_id,
       account_id: String(profile.data.id),
       display_name: profile.data.username ? "@" + profile.data.username : profile.data.name,
       avatar_url: profile.data.profile_image_url || null,
@@ -10232,6 +10238,7 @@ route("GET", "/auth/mastodon/callback", async ({ res, url }) => {
     });
     if (!profile.id) throw new Error("Mastodon did not return an account profile.");
     await saveSocialAccount("mastodon", pending.user_id, {
+      workspace_id: pending.workspace_id,
       account_id: String(profile.id),
       display_name: profile.acct ? "@" + profile.acct : profile.username,
       avatar_url: profile.avatar || null, access_token: token.access_token,
@@ -10273,6 +10280,7 @@ route("POST", "/api/bluesky/connect", async ({ res, user, req }) => {
   const avatarUrl = typeof profile?.avatar === "string" ? profile.avatar : null;
   const displayName = profile?.handle ? "@" + profile.handle : (session.handle ? "@" + session.handle : identifier);
   await saveSocialAccount("bluesky", user.id, {
+    workspace_id: user.workspace_id,
     account_id: session.did, display_name: displayName, avatar_url: avatarUrl,
     access_token: session.accessJwt, refresh_token: session.refreshJwt,
     expires_in: 90 * 60, instance_url: BLUESKY_PDS_URL,
@@ -10285,11 +10293,11 @@ route("POST", "/api/bluesky/connect", async ({ res, user, req }) => {
 
 for (const provider of SOCIAL_MANAGED_PROVIDERS) {
   route("GET", "/api/" + provider.replace("_", "-") + "/status", async ({ res, user }) => {
-    sendJson(res, 200, await socialAccountStatus(provider, user.id));
+    sendJson(res, 200, await socialAccountStatus(provider, user.id, user.workspace_id));
   }, { auth: true });
   route("DELETE", "/api/" + provider.replace("_", "-") + "/disconnect", async ({ res, user }) => {
     const { error } = await supabaseAdmin.from("social_accounts").delete()
-      .eq("user_id", user.id).eq("provider", provider);
+      .eq("workspace_id", user.workspace_id).eq("provider", provider);
     if (error) throw dbError("social_accounts.delete " + provider, error);
     sendJson(res, 200, { success: true });
   }, { auth: true });
