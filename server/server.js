@@ -10681,9 +10681,13 @@ const server = createServer(async (req, res) => {
       }
       // Workspace selection is untrusted client input: resolve it through
       // the membership table before exposing it to any authenticated route.
-      const workspaceId = pathname.startsWith("/api/workspaces")
-        ? null
-        : await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"]);
+      const workspaceScopedRequest =
+        /^\/api\/(posts|tags|groups|saved-replies|ideas)(\/|$)/.test(pathname) ||
+        /^\/api\/(tiktok|pinterest|youtube|google-drive|google-photos|canva|dropbox|instagram|threads|facebook|linkedin|x|bluesky|mastodon)(\/|$)/.test(pathname) ||
+        /(?:oauth|connect|disconnect|social-account|channels?)/i.test(pathname);
+      const workspaceId = workspaceScopedRequest
+        ? await resolveWorkspaceIdForUser(user.id, req.headers["x-stone-workspace-id"])
+        : null;
       ctx.user = workspaceId ? { ...user, workspace_id: workspaceId } : user;
       ctx.workspaceId = workspaceId;
       ctx.token = token;
