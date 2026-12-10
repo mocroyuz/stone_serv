@@ -2782,10 +2782,17 @@ function checkOAuthState(provider, state, userId) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return "bad_signature";
     }
-    const [stateProvider, stateUserId, expiresAt] = payload.split(".");
+    const [stateProvider, stateUserId, expiresAt, _nonce, workspaceId] = payload.split(".");
     if (stateProvider !== provider) return "wrong_provider";
     if (stateUserId !== userId) return "wrong_user";
     if (!(Number(expiresAt) > Date.now())) return "expired";
+    const context = workspaceRequestContext.getStore();
+    if (context) {
+      if (context.userId && context.userId !== userId) return "wrong_user";
+      if (context.workspaceId && workspaceId && context.workspaceId !== workspaceId) return "workspace_mismatch";
+      context.userId = userId;
+      context.workspaceId = workspaceId || context.workspaceId || null;
+    }
     return null;
   } catch {
     return "malformed_state";
