@@ -5710,7 +5710,7 @@ route("GET", "/api/tags", async ({ res, user }) => {
   const { data, error } = await supabaseAdmin
     .from("tags")
     .select("id,name,color,created_at,updated_at")
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .order("name", { ascending: true });
   if (error) {
     if (isSchemaCacheMissingError(error)) {
@@ -5740,7 +5740,7 @@ route(["POST", "PUT"], "/api/tags", async ({ req, res, user }) => {
     const { count, error: countError } = await supabaseAdmin
       .from("tags")
       .select("id", { count: "exact", head: true })
-      .eq("user_id", user.id);
+      .eq("workspace_id", user.workspace_id);
     if (countError) {
       if (isSchemaCacheMissingError(countError)) {
         throw new HttpError(503, "Tags are not available yet", "TAGS_UNAVAILABLE");
@@ -5757,6 +5757,7 @@ route(["POST", "PUT"], "/api/tags", async ({ req, res, user }) => {
   }
   const row = {
     user_id: user.id,
+    workspace_id: user.workspace_id,
     name,
     color,
     updated_at: new Date().toISOString(),
@@ -5766,7 +5767,7 @@ route(["POST", "PUT"], "/api/tags", async ({ req, res, user }) => {
         .from("tags")
         .update(row)
         .eq("id", id)
-        .eq("user_id", user.id)
+        .eq("workspace_id", user.workspace_id)
         .select("id,name,color,created_at,updated_at")
         .maybeSingle()
     : supabaseAdmin
@@ -5805,7 +5806,7 @@ route("DELETE", "/api/tags", async ({ req, res, url, user }) => {
     .from("tags")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .select("id")
     .maybeSingle();
   if (error) {
@@ -5867,7 +5868,7 @@ route("GET", "/api/groups", async ({ res, user }) => {
   const { data, error } = await supabaseAdmin
     .from("groups")
     .select(GROUP_COLUMNS)
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .order("created_at", { ascending: true });
   if (error) {
     if (isSchemaCacheMissingError(error)) {
@@ -5897,7 +5898,7 @@ route(["POST", "PUT"], "/api/groups", async ({ req, res, user }) => {
     const { count, error: countError } = await supabaseAdmin
       .from("groups")
       .select("id", { count: "exact", head: true })
-      .eq("user_id", user.id);
+      .eq("workspace_id", user.workspace_id);
     if (countError) {
       if (isSchemaCacheMissingError(countError)) {
         throw new HttpError(503, "Groups are not available yet", "GROUPS_UNAVAILABLE");
@@ -5915,6 +5916,7 @@ route(["POST", "PUT"], "/api/groups", async ({ req, res, user }) => {
 
   const row = {
     user_id: user.id,
+    workspace_id: user.workspace_id,
     name,
     color,
     updated_at: new Date().toISOString(),
@@ -5925,7 +5927,7 @@ route(["POST", "PUT"], "/api/groups", async ({ req, res, user }) => {
         .from("groups")
         .update(row)
         .eq("id", id)
-        .eq("user_id", user.id)
+        .eq("workspace_id", user.workspace_id)
         .select(GROUP_COLUMNS)
         .maybeSingle()
     : supabaseAdmin
@@ -5965,7 +5967,7 @@ route("DELETE", "/api/groups", async ({ req, res, url, user }) => {
     .from("groups")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .select("id")
     .maybeSingle();
   if (error) {
@@ -6030,7 +6032,7 @@ route("GET", "/api/saved-replies", async ({ res, user }) => {
   const { data, error } = await supabaseAdmin
     .from("saved_replies")
     .select(SAVED_REPLY_COLUMNS)
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .order("created_at", { ascending: true });
   if (error) {
     if (isSchemaCacheMissingError(error)) {
@@ -6059,7 +6061,7 @@ route(["POST", "PUT"], "/api/saved-replies", async ({ req, res, user }) => {
     const { count, error: countError } = await supabaseAdmin
       .from("saved_replies")
       .select("id", { count: "exact", head: true })
-      .eq("user_id", user.id);
+      .eq("workspace_id", user.workspace_id);
     if (countError) {
       if (isSchemaCacheMissingError(countError)) {
         throw new HttpError(503, "Saved replies are not available yet", "SAVED_REPLIES_UNAVAILABLE");
@@ -6076,6 +6078,7 @@ route(["POST", "PUT"], "/api/saved-replies", async ({ req, res, user }) => {
   }
   const row = {
     user_id: user.id,
+    workspace_id: user.workspace_id,
     name,
     content,
     updated_at: new Date().toISOString(),
@@ -6085,7 +6088,7 @@ route(["POST", "PUT"], "/api/saved-replies", async ({ req, res, user }) => {
         .from("saved_replies")
         .update(row)
         .eq("id", id)
-        .eq("user_id", user.id)
+        .eq("workspace_id", user.workspace_id)
         .select(SAVED_REPLY_COLUMNS)
         .maybeSingle()
     : supabaseAdmin
@@ -6121,7 +6124,7 @@ route("DELETE", "/api/saved-replies", async ({ req, res, url, user }) => {
     .from("saved_replies")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id)
     .select("id")
     .maybeSingle();
   if (error) {
