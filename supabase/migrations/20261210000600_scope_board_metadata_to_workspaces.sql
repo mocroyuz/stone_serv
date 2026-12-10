@@ -44,18 +44,18 @@ drop policy if exists saved_replies_owner_all on public.saved_replies;
 
 create policy workspace_members_manage_tags
   on public.tags for all to authenticated
-  using (public.is_workspace_member(workspace_id, (select auth.uid())))
-  with check (public.is_workspace_member(workspace_id, (select auth.uid())));
+  using ((select private.is_workspace_member(workspace_id)))
+  with check ((select private.is_workspace_member(workspace_id)));
 
 create policy workspace_members_manage_groups
   on public.groups for all to authenticated
-  using (public.is_workspace_member(workspace_id, (select auth.uid())))
-  with check (public.is_workspace_member(workspace_id, (select auth.uid())));
+  using ((select private.is_workspace_member(workspace_id)))
+  with check ((select private.is_workspace_member(workspace_id)));
 
 create policy workspace_members_manage_saved_replies
   on public.saved_replies for all to authenticated
-  using (public.is_workspace_member(workspace_id, (select auth.uid())))
-  with check (public.is_workspace_member(workspace_id, (select auth.uid())));
+  using ((select private.is_workspace_member(workspace_id)))
+  with check ((select private.is_workspace_member(workspace_id)));
 
 notify pgrst, 'reload schema';
 commit;
