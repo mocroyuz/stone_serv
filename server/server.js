@@ -4808,6 +4808,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
           : invite.email ? [invite.email] : [];
       return emails.map((email) => ({
         id: "pending-" + invite.id + "-" + email,
+        invitation_id: invite.id,
         name: email.split("@")[0].replace(/[._-]+/g, " "),
         email,
         avatar_url: null,
