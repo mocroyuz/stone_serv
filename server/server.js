@@ -6353,11 +6353,12 @@ route("GET", "/api/posts", async ({ res, url, user }) => {
 route("DELETE", "/api/posts", async ({ res, url, user }) => {
   const id = url.searchParams.get("id");
   if (!id) throw new HttpError(400, "Missing post id", "POST_ID_REQUIRED");
+  await requireWorkspaceRole(user.workspace_id, user.id, ["Owner", "Admin", "Editor"]);
   const { error } = await supabaseAdmin
     .from("scheduled_posts")
     .delete()
     .eq("id", id)
-    .eq("user_id", user.id);
+    .eq("workspace_id", user.workspace_id);
   if (error) throw dbError("scheduled_posts.delete", error);
   sendJson(res, 200, { success: true });
 }, { auth: true });
@@ -10118,7 +10119,7 @@ route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
     const { data: previousLinkedInAccount, error: previousLinkedInAccountError } = await supabaseAdmin
       .from("social_accounts")
       .select("avatar_url")
-      .eq("user_id", pending.user_id)
+      .eq("workspace_id", pending.workspace_id)
       .eq("provider", "linkedin")
       .maybeSingle();
     if (previousLinkedInAccountError) {
