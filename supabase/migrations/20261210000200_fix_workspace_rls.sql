@@ -1,53 +1,53 @@
 -- Avoid recursive RLS evaluation when policies inspect workspace membership.
 begin;
 
-create or replace function public.is_workspace_member(
-  target_workspace uuid,
-  target_user uuid default auth.uid()
-)
+create schema if not exists private;
+revoke all on schema private from public, anon;
+grant usage on schema private to authenticated, service_role;
+
+create or replace function private.is_workspace_member(target_workspace uuid)
 returns boolean
 language sql
 stable
 security definer
-set search_path = pg_catalog, public
+set search_path = ''
 as $$
   select exists (
     select 1
     from public.workspace_members wm
     where wm.workspace_id = target_workspace
-      and wm.user_id = target_user
+      and wm.user_id = (select auth.uid())
   );
 $$;
 
-create or replace function public.has_workspace_role(
+create or replace function private.has_workspace_role(
   target_workspace uuid,
-  allowed_roles text[],
-  target_user uuid default auth.uid()
+  allowed_roles text[]
 )
 returns boolean
 language sql
 stable
 security definer
-set search_path = pg_catalog, public
+set search_path = ''
 as $$
   select exists (
     select 1
     from public.workspace_members wm
     where wm.workspace_id = target_workspace
-      and wm.user_id = target_user
+      and wm.user_id = (select auth.uid())
       and wm.role = any(allowed_roles)
   );
 $$;
 
-revoke all on function public.is_workspace_member(uuid, uuid) from public, anon;
-revoke all on function public.has_workspace_role(uuid, text[], uuid) from public, anon;
-grant execute on function public.is_workspace_member(uuid, uuid) to authenticated, service_role;
-grant execute on function public.has_workspace_role(uuid, text[], uuid) to authenticated, service_role;
+revoke all on function private.is_workspace_member(uuid) from public, anon;
+revoke all on function private.has_workspace_role(uuid, text[]) from public, anon;
+grant execute on function private.is_workspace_member(uuid) to authenticated, service_role;
+grant execute on function private.has_workspace_role(uuid, text[]) to authenticated, service_role;
 
 drop policy if exists workspace_members_can_read_workspaces on public.workspaces;
 create policy workspace_members_can_read_workspaces
   on public.workspaces for select to authenticated
-  using (public.is_workspace_member(id, (select auth.uid())));
+  using ((select private.is_workspace_member(id)));
 
 drop policy if exists workspace_members_can_read_members on public.workspace_members;
 create policy workspace_members_can_read_members
