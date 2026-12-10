@@ -4932,17 +4932,29 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
   if (allowedEmails.length && !allowedEmails.includes(normalizeEmail(user.email))) {
     throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
   }
-  const { error: memberError } = await supabaseAdmin
-    .from("workspace_members")
-    .upsert({ workspace_id: invitation.workspace_id, user_id: user.id, role: invitation.role, invited_by: invitation.invited_by }, { onConflict: "workspace_id,user_id" });
-  if (memberError) throw dbError("workspace_members.accept", memberError);
-  const { error: acceptError } = await supabaseAdmin
+  const { data: claimed, error: claimError } = await supabaseAdmin
     .from("workspace_invitations")
     .update({ accepted_at: new Date().toISOString() })
     .eq("id", invitation.id)
-    .is("accepted_at", null);
-  if (acceptError) throw dbError("workspace_invitations.accept", acceptError);
-  sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: invitation.role });
+    .is("accepted_at", null)
+    .select("id")
+    .maybeSingle();
+  if (claimError) throw dbError("workspace_invitations.claim", claimError);
+  if (!claimed) throw new HttpError(400, "This invitation has already been used.", "WORKSPACE_INVITATION_INVALID");
+
+  const { error: memberError } = await supabaseAdmin
+    .from("workspace_members")
+    .insert({
+      workspace_id: invitation.workspace_id,
+      user_id: user.id,
+      role: invitation.role,
+      invited_by: invitation.invited_by,
+    });
+  if (memberError && memberError.code !== "23505") {
+    await supabaseAdmin.from("workspace_invitations").update({ accepted_at: null }).eq("id", invitation.id);
+    throw dbError("workspace_members.accept", memberError);
+  }
+  sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: memberError?.code === "23505" ? "Existing member" : invitation.role });
 }, { auth: true });
 
 // ============================================================
