@@ -4795,15 +4795,17 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
     }));
     const { data: pendingInvites, error: inviteError } = await supabaseAdmin
       .from("workspace_invitations")
-      .select("id,allowed_emails,role,email")
+      .select("id,allowed_emails,invitee_emails,role,email")
       .eq("workspace_id", workspace.id)
       .is("accepted_at", null)
       .gt("expires_at", new Date().toISOString());
     if (inviteError) throw dbError("workspace_invitations.list", inviteError);
     const pendingMembers = (pendingInvites || []).flatMap((invite) => {
-      const emails = Array.isArray(invite.allowed_emails) && invite.allowed_emails.length
-        ? invite.allowed_emails
-        : invite.email ? [invite.email] : [];
+      const emails = Array.isArray(invite.invitee_emails) && invite.invitee_emails.length
+        ? invite.invitee_emails
+        : Array.isArray(invite.allowed_emails) && invite.allowed_emails.length
+          ? invite.allowed_emails
+          : invite.email ? [invite.email] : [];
       return emails.map((email) => ({
         id: "pending-" + invite.id + "-" + email,
         name: email.split("@")[0].replace(/[._-]+/g, " "),
@@ -4898,6 +4900,7 @@ route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
       workspace_id: workspaceId,
       email: null,
       allowed_emails: access === "invited" ? emails : [],
+      invitee_emails: emails,
       role,
       token_hash: sha256(token),
       invited_by: user.id,
