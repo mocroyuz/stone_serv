@@ -4838,32 +4838,31 @@ route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
     ? [...new Set(body.emails.map((value) => normalizeEmail(value)).filter((value) => EMAIL_REGEX.test(value)))].slice(0, 20)
     : [];
   const role = ["Admin", "Editor", "Viewer"].includes(body.role) ? body.role : "Editor";
+  const access = body.access === "anyone" ? "anyone" : "invited";
   if (!workspaceId || !emails.length) throw new HttpError(400, "A workspace and at least one valid email address are required.");
   await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
   const { data: workspace, error: workspaceError } = await supabaseAdmin
     .from("workspaces").select("id,name").eq("id", workspaceId).single();
   if (workspaceError || !workspace) throw dbError("workspaces.invitation lookup", workspaceError);
-  const invitations = [];
-  for (const email of emails) {
-    const token = crypto.randomBytes(32).toString("base64url");
-    const { data, error } = await supabaseAdmin
-      .from("workspace_invitations")
-      .insert({
-        workspace_id: workspaceId,
-        email,
-        role,
-        token_hash: sha256(token),
-        invited_by: user.id,
-        expires_at: iso(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      })
-      .select("id,email,role,expires_at")
-      .single();
-    if (error) throw dbError("workspace_invitations.create", error);
-    invitations.push({
-      ...data,
-      invite_url: APP_URL + "/#/invite?token=" + encodeURIComponent(token),
-    });
-  }
+  const token = crypto.randomBytes(32).toString("base64url");
+  const { data, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .insert({
+      workspace_id: workspaceId,
+      email: null,
+      allowed_emails: access === "invited" ? emails : [],
+      role,
+      token_hash: sha256(token),
+      invited_by: user.id,
+      expires_at: iso(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    })
+    .select("id,role,expires_at")
+    .single();
+  if (error) throw dbError("workspace_invitations.create", error);
+  const invitations = [{
+    ...data,
+    invite_url: APP_URL + "/#/invite?token=" + encodeURIComponent(token),
+  }];
   sendJson(res, 201, { success: true, workspace, invitations });
 }, { auth: true });
 
@@ -4873,19 +4872,22 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
   if (!token || token.length > 256) throw new HttpError(400, "A valid invitation token is required.");
   const { data: invitation, error } = await supabaseAdmin
     .from("workspace_invitations")
-    .select("id,workspace_id,email,role,expires_at,accepted_at")
+    .select("id,workspace_id,email,allowed_emails,role,expires_at,accepted_at,invited_by")
     .eq("token_hash", sha256(token))
     .maybeSingle();
   if (error) throw dbError("workspace_invitations.lookup", error);
   if (!invitation || invitation.accepted_at || new Date(invitation.expires_at).getTime() <= Date.now()) {
     throw new HttpError(400, "This invitation is invalid, expired or already used.", "WORKSPACE_INVITATION_INVALID");
   }
-  if (invitation.email && normalizeEmail(invitation.email) !== normalizeEmail(user.email)) {
+  const allowedEmails = Array.isArray(invitation.allowed_emails)
+    ? invitation.allowed_emails.map(normalizeEmail)
+    : invitation.email ? [normalizeEmail(invitation.email)] : [];
+  if (allowedEmails.length && !allowedEmails.includes(normalizeEmail(user.email))) {
     throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
   }
   const { error: memberError } = await supabaseAdmin
     .from("workspace_members")
-    .upsert({ workspace_id: invitation.workspace_id, user_id: user.id, role: invitation.role, invited_by: null }, { onConflict: "workspace_id,user_id" });
+    .upsert({ workspace_id: invitation.workspace_id, user_id: user.id, role: invitation.role, invited_by: invitation.invited_by }, { onConflict: "workspace_id,user_id" });
   if (memberError) throw dbError("workspace_members.accept", memberError);
   const { error: acceptError } = await supabaseAdmin
     .from("workspace_invitations")
