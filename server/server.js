@@ -4880,6 +4880,60 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace: data });
 }, { auth: true });
 
+route("PATCH", "/api/workspaces/members/role", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "");
+  const memberId = String(body.member_id || "");
+  const role = String(body.role || "");
+  if (!workspaceId || !memberId || !["Admin", "Editor", "Viewer"].includes(role)) {
+    throw new HttpError(400, "A workspace, member and valid role are required.");
+  }
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  const { data: target, error: targetError } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id,role")
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", memberId)
+    .maybeSingle();
+  if (targetError) throw dbError("workspace_members.role lookup", targetError);
+  if (!target || target.role === "Owner") throw new HttpError(403, "The workspace owner role cannot be changed.", "WORKSPACE_OWNER_PROTECTED");
+  if (actor.role === "Admin" && (target.role === "Admin" || role === "Admin")) {
+    throw new HttpError(403, "Admins can manage Editors and Viewers only.", "WORKSPACE_ROLE_FORBIDDEN");
+  }
+  const { error } = await supabaseAdmin
+    .from("workspace_members")
+    .update({ role })
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", memberId);
+  if (error) throw dbError("workspace_members.role update", error);
+  sendJson(res, 200, { success: true, member_id: memberId, role });
+}, { auth: true });
+
+route("PATCH", "/api/workspaces/invitations/role", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "");
+  const invitationId = String(body.invitation_id || "");
+  const role = String(body.role || "");
+  if (!workspaceId || !invitationId || !["Admin", "Editor", "Viewer"].includes(role)) {
+    throw new HttpError(400, "A workspace, invitation and valid role are required.");
+  }
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  if (actor.role === "Admin" && role === "Admin") {
+    throw new HttpError(403, "Admins cannot grant the Admin role.", "WORKSPACE_ROLE_FORBIDDEN");
+  }
+  const { data, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .update({ role })
+    .eq("id", invitationId)
+    .eq("workspace_id", workspaceId)
+    .is("accepted_at", null)
+    .select("id,role")
+    .maybeSingle();
+  if (error) throw dbError("workspace_invitations.role update", error);
+  if (!data) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+  sendJson(res, 200, { success: true, invitation_id: data.id, role: data.role });
+}, { auth: true });
+
 route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const workspaceId = String(body.workspace_id || "");
