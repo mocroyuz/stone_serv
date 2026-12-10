@@ -2967,8 +2967,8 @@ function buildTikTokTokenRow(t) {
 
 async function saveTikTokTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin.from("tiktok_accounts").upsert(
-    { user_id: userId, ...buildTikTokTokenRow(t), ...extra },
-    { onConflict: "user_id" }
+    { user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildTikTokTokenRow(t), ...extra },
+    { onConflict: "workspace_id" }
   );
   if (error) throw new Error(error.message);
   clearTikTokProfileThrottle(userId);
@@ -3486,11 +3486,12 @@ async function savePinterestTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin.from("pinterest_accounts").upsert(
     {
       user_id: userId,
+      workspace_id: await workspaceIdForUser(userId),
       ...buildPinterestTokenRow(t, { replaceRefresh: true }),
       api_env: PINTEREST_ENVIRONMENT,
       ...extra,
     },
-    { onConflict: "user_id" }
+    { onConflict: "workspace_id" }
   );
   if (error) throw dbError("pinterest_accounts upsert", error);
 }
@@ -3620,7 +3621,7 @@ function buildYouTubeTokenRow(t) {
 async function saveYouTubeTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin
     .from("youtube_accounts")
-    .upsert({ user_id: userId, ...buildYouTubeTokenRow(t), ...extra }, { onConflict: "user_id" });
+    .upsert({ user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildYouTubeTokenRow(t), ...extra }, { onConflict: "workspace_id" });
   if (error) throw dbError("youtube_accounts upsert", error);
 }
 
@@ -4144,7 +4145,7 @@ function buildGDriveTokenRow(t) {
 async function saveGDriveTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin
     .from("google_drive_accounts")
-    .upsert({ user_id: userId, ...buildGDriveTokenRow(t), ...extra }, { onConflict: "user_id" });
+    .upsert({ user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildGDriveTokenRow(t), ...extra }, { onConflict: "workspace_id" });
   if (error) throw dbError("google_drive_accounts upsert", error);
 }
 
@@ -4251,7 +4252,7 @@ function buildGPhotosTokenRow(t) {
 async function saveGPhotosTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin
     .from("google_photos_accounts")
-    .upsert({ user_id: userId, ...buildGPhotosTokenRow(t), ...extra }, { onConflict: "user_id" });
+    .upsert({ user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildGPhotosTokenRow(t), ...extra }, { onConflict: "workspace_id" });
   if (error) throw dbError("google_photos_accounts upsert", error);
 }
 
@@ -4421,7 +4422,7 @@ function buildCanvaTokenRow(t) {
 async function saveCanvaTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin
     .from("canva_accounts")
-    .upsert({ user_id: userId, ...buildCanvaTokenRow(t), ...extra }, { onConflict: "user_id" });
+    .upsert({ user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildCanvaTokenRow(t), ...extra }, { onConflict: "workspace_id" });
   if (error) throw dbError("canva_accounts upsert", error);
 }
 
@@ -4573,7 +4574,7 @@ function buildDropboxTokenRow(t) {
 async function saveDropboxTokens(userId, t, extra = {}) {
   const { error } = await supabaseAdmin
     .from("dropbox_accounts")
-    .upsert({ user_id: userId, ...buildDropboxTokenRow(t), ...extra }, { onConflict: "user_id" });
+    .upsert({ user_id: userId, workspace_id: await workspaceIdForUser(userId), ...buildDropboxTokenRow(t), ...extra }, { onConflict: "workspace_id" });
   if (error) throw dbError("dropbox_accounts upsert", error);
 }
 
@@ -4662,6 +4663,7 @@ async function instagramGraphRequest(pathname, params = {}) {
 async function saveInstagramTokens(userId, t, extra = {}) {
   const row = {
     user_id: userId,
+    workspace_id: await workspaceIdForUser(userId),
     access_token: encryptSecret(t.access_token),
     access_expires_at: t.expires_in
       ? iso(Date.now() + Number(t.expires_in) * 1000)
@@ -4671,7 +4673,7 @@ async function saveInstagramTokens(userId, t, extra = {}) {
   };
   const { error } = await supabaseAdmin
     .from("instagram_accounts")
-    .upsert(row, { onConflict: "user_id" });
+    .upsert(row, { onConflict: "workspace_id" });
   if (error) throw dbError("instagram_accounts upsert", error);
 }
 
@@ -9100,7 +9102,7 @@ route("GET", "/auth/threads/callback", async ({ res, url }) => {
         access_issued_at: now, access_refreshed_at: null, last_error: longError ? longError.slice(0, 500) : null,
         account_id: String(profile.id), display_name: profile.username || null,
         avatar_url: profile.threads_profile_picture_url || null, updated_at: now,
-      }, { onConflict: "user_id" });
+      }, { onConflict: "workspace_id" });
       if (error) throw dbError("threads_accounts upsert", error);
     });
     redirectTo(res, frontBase + "&threads=1");
