@@ -6228,7 +6228,7 @@ async function createPost({ req, res, user }) {
   if (data.scheduleMode !== "save_in_folder") {
     for (const provider of SOCIAL_MANAGED_PROVIDERS) {
       if (!networks.includes(provider)) continue;
-      const account = await getSocialAccount(provider, userId, { refresh: false });
+      const account = await getSocialAccount(provider, userId, { refresh: false, workspaceId: user.workspace_id });
       if (!account?.access_token) {
         throw new HttpError(409, SOCIAL_PROVIDER_LABELS[provider] + " is not connected. Connect it from Settings > Channels first.", "SOCIAL_ACCOUNT_NOT_CONNECTED");
       }
@@ -6281,6 +6281,7 @@ async function createPost({ req, res, user }) {
       : shared;
     rows.push({
       user_id: userId,
+      workspace_id: user.workspace_id || await personalWorkspaceId(userId),
       network,
       channel_key: channelKeys[network] ?? null,
       title: String(data.title || "").slice(0, 500),
@@ -6335,7 +6336,7 @@ route("GET", "/api/posts", async ({ res, url, user }) => {
   let q = supabaseAdmin
     .from("scheduled_posts")
     .select("*")
-    .eq("user_id", user.id)
+    .eq("workspace_id", user.workspace_id || await personalWorkspaceId(user.id))
     .not("scheduled_at", "is", null)
     .order("scheduled_at");
   const from = url.searchParams.get("from");
@@ -9710,7 +9711,7 @@ async function publishSocialPost(post) {
     throw new HttpError(400, "Unsupported social provider.", "SOCIAL_PROVIDER_UNSUPPORTED");
   }
   const text = socialRequireNoMedia(post, provider);
-  const account = await getSocialAccount(provider, post.user_id);
+  const account = await getSocialAccount(provider, post.user_id, { workspaceId: post.workspace_id });
   if (!account?.access_token) throw reconnectError(SOCIAL_PROVIDER_LABELS[provider], "SOCIAL_ACCOUNT_MISSING");
   let result;
 
