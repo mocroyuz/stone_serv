@@ -9707,6 +9707,70 @@ function socialCallbackError(res, provider, error) {
   socialRedirect(res, provider, error?.message || String(error));
 }
 
+// LinkedIn publishes the same OIDC profile claims in UserInfo and, when
+// available, the signed ID token. Verify the ID token before using its
+// picture claim as a fallback for UserInfo responses without "picture".
+let linkedinJwksCache = null;
+let linkedinJwksExpiresAt = 0;
+
+function decodeLinkedInJwtPart(part) {
+  try {
+    return JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+  } catch {
+    throw new Error("LinkedIn returned a malformed ID token.");
+  }
+}
+
+async function verifyLinkedInIdToken(idToken) {
+  if (typeof idToken !== "string" || !idToken) return null;
+  const parts = idToken.split(".");
+  if (parts.length !== 3) throw new Error("LinkedIn returned a malformed ID token.");
+
+  const header = decodeLinkedInJwtPart(parts[0]);
+  const claims = decodeLinkedInJwtPart(parts[1]);
+  if (header.alg !== "RS256" || typeof header.kid !== "string") {
+    throw new Error("LinkedIn ID token uses an unsupported signing algorithm.");
+  }
+
+  let jwks = linkedinJwksCache;
+  if (!jwks || Date.now() >= linkedinJwksExpiresAt) {
+    const response = await fetch("https://www.linkedin.com/oauth/openid/jwks", {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error("Unable to retrieve LinkedIn's signing keys.");
+    jwks = await response.json();
+    if (!Array.isArray(jwks?.keys)) throw new Error("LinkedIn's signing-key response is invalid.");
+    linkedinJwksCache = jwks;
+    linkedinJwksExpiresAt = Date.now() + 60 * 60 * 1000;
+  }
+
+  const jwk = jwks.keys.find((key) => key?.kid === header.kid && key?.kty === "RSA");
+  if (!jwk) throw new Error("LinkedIn ID token signing key was not found.");
+  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+  const signedContent = Buffer.from(parts[0] + "." + parts[1]);
+  const signature = Buffer.from(parts[2], "base64url");
+  if (!crypto.verify("RSA-SHA256", signedContent, publicKey, signature)) {
+    throw new Error("LinkedIn ID token signature is invalid.");
+  }
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (
+    claims.iss !== "https://www.linkedin.com" ||
+    !audiences.includes(LINKEDIN_CLIENT_ID) ||
+    !Number.isFinite(Number(claims.exp)) ||
+    Number(claims.exp) <= nowSeconds ||
+    !Number.isFinite(Number(claims.iat)) ||
+    Number(claims.iat) > nowSeconds + 60 ||
+    typeof claims.sub !== "string" ||
+    (claims.azp && claims.azp !== LINKEDIN_CLIENT_ID)
+  ) {
+    throw new Error("LinkedIn ID token claims failed validation.");
+  }
+  return claims;
+}
+
 // Facebook Pages OAuth. Uses the Meta app credentials already created for Stone's Instagram integration.
 route("POST", "/api/facebook/auth/url", async ({ res, user }) => {
   if (!FACEBOOK_ENABLED) throw new HttpError(503, "Set META_APP_ID, META_APP_SECRET and FACEBOOK_REDIRECT_URI on Render first.", "FACEBOOK_NOT_CONFIGURED");
@@ -9798,9 +9862,36 @@ route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
     });
     if (!profile.sub) throw new Error("LinkedIn did not return a member ID.");
 
-    // LinkedIn may omit the optional OIDC "picture" claim on a later
-    // authorization. Preserve the previously saved avatar instead of
-    // overwriting it with null during account re-connection.
+    // Prefer the UserInfo picture. If LinkedIn omits it, use the picture claim
+    // from the ID token only after validating its RS256 signature and claims.
+    let verifiedIdTokenClaims = null;
+    if (token.id_token) {
+      try {
+        verifiedIdTokenClaims = await verifyLinkedInIdToken(token.id_token);
+        if (verifiedIdTokenClaims?.sub && String(verifiedIdTokenClaims.sub) !== String(profile.sub)) {
+          throw new Error("LinkedIn ID token and UserInfo member IDs do not match.");
+        }
+      } catch (idTokenError) {
+        console.warn("[linkedin:callback] ID token fallback unavailable:", idTokenError?.message || idTokenError);
+      }
+    }
+    const userInfoPicture =
+      typeof profile.picture === "string" && profile.picture.startsWith("https://")
+        ? profile.picture
+        : null;
+    const idTokenPicture =
+      typeof verifiedIdTokenClaims?.picture === "string" &&
+      verifiedIdTokenClaims.picture.startsWith("https://")
+        ? verifiedIdTokenClaims.picture
+        : null;
+    const linkedinProfilePicture = userInfoPicture || idTokenPicture;
+
+    // LinkedIn may omit the optional OIDC "picture" claim. Preserve a photo
+    // already stored for the same member, but log when neither signed source
+    // provides a new one so the LinkedIn app permissions can be checked.
+    if (!linkedinProfilePicture) {
+      console.warn("[linkedin:callback] LinkedIn returned no profile picture claim in UserInfo or the verified ID token. Check OIDC product access and the member's profile photo.");
+    }
     const { data: previousLinkedInAccount, error: previousLinkedInAccountError } = await supabaseAdmin
       .from("social_accounts")
       .select("avatar_url")
@@ -9811,9 +9902,7 @@ route("GET", "/auth/linkedin/callback", async ({ res, url }) => {
       throw dbError("social_accounts LinkedIn avatar lookup", previousLinkedInAccountError);
     }
     const linkedinAvatarUrl =
-      (typeof profile.picture === "string" && profile.picture.trim())
-        ? profile.picture.trim()
-        : previousLinkedInAccount?.avatar_url || null;
+      linkedinProfilePicture || previousLinkedInAccount?.avatar_url || null;
 
     await saveSocialAccount("linkedin", pending.user_id, {
       account_id: String(profile.sub), display_name: profile.name || profile.email || "LinkedIn",
