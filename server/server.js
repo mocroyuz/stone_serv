@@ -4857,7 +4857,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
     }));
     const { data: pendingInvites, error: inviteError } = await supabaseAdmin
       .from("workspace_invitations")
-      .select("id,allowed_emails,invitee_emails,role,email")
+      .select("id,allowed_emails,invitee_emails,role,email,created_at")
       .eq("workspace_id", workspace.id)
       .gt("expires_at", new Date().toISOString());
     if (inviteError) throw dbError("workspace_invitations.list", inviteError);
@@ -4892,6 +4892,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
         email: profile?.email || email,
         avatar_url: metadata.custom_avatar_url || metadata.avatar_url || metadata.picture || null,
         role: invite.role,
+        invited_at: invite.created_at || null,
         pending: true,
       };
     });
