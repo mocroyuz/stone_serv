@@ -4963,6 +4963,89 @@ route("PATCH", "/api/workspaces/invitations/role", async ({ req, res, user }) =>
   sendJson(res, 200, { success: true, invitation_id: data.id, role: data.role });
 }, { auth: true });
 
+route("GET", "/api/workspaces/invitations/incoming", async ({ res, user }) => {
+  const email = normalizeEmail(user.email);
+  const now = new Date().toISOString();
+  const [byInvitee, byAllowed, byLegacy] = await Promise.all([
+    supabaseAdmin.from("workspace_invitations")
+      .select("id,workspace_id,invitee_emails,allowed_emails,email,role,expires_at,invited_by,accepted_at")
+      .contains("invitee_emails", [email]).is("accepted_at", null).gt("expires_at", now),
+    supabaseAdmin.from("workspace_invitations")
+      .select("id,workspace_id,invitee_emails,allowed_emails,email,role,expires_at,invited_by,accepted_at")
+      .contains("allowed_emails", [email]).is("accepted_at", null).gt("expires_at", now),
+    supabaseAdmin.from("workspace_invitations")
+      .select("id,workspace_id,invitee_emails,allowed_emails,email,role,expires_at,invited_by,accepted_at")
+      .eq("email", email).is("accepted_at", null).gt("expires_at", now),
+  ]);
+  for (const result of [byInvitee, byAllowed, byLegacy]) {
+    if (result.error) throw dbError("workspace_invitations.incoming", result.error);
+  }
+  const unique = new Map();
+  for (const row of [...(byInvitee.data || []), ...(byAllowed.data || []), ...(byLegacy.data || [])]) unique.set(row.id, row);
+  const rows = [...unique.values()];
+  if (!rows.length) {
+    sendJson(res, 200, { success: true, invitations: [] }, { "Cache-Control": "no-store, private" });
+    return;
+  }
+  const workspaceIds = [...new Set(rows.map((row) => row.workspace_id))];
+  const { data: workspaces, error: workspaceError } = await supabaseAdmin
+    .from("workspaces").select("id,name").in("id", workspaceIds);
+  if (workspaceError) throw dbError("workspaces.incoming invitations", workspaceError);
+  const workspaceById = new Map((workspaces || []).map((workspace) => [workspace.id, workspace]));
+  const { data: memberships, error: membershipError } = await supabaseAdmin
+    .from("workspace_members").select("workspace_id").eq("user_id", user.id).in("workspace_id", workspaceIds);
+  if (membershipError) throw dbError("workspace_members.incoming invitations", membershipError);
+  const joined = new Set((memberships || []).map((item) => item.workspace_id));
+  const invitations = await Promise.all(rows.filter((row) => !joined.has(row.workspace_id)).map(async (row) => {
+    const inviterResult = await supabaseAdmin.auth.admin.getUserById(row.invited_by);
+    const inviter = inviterResult?.data?.user;
+    const metadata = inviter?.user_metadata || {};
+    const inviterName = [metadata.first_name, metadata.last_name].filter(Boolean).join(" ").trim()
+      || inviter?.email?.split("@")[0] || "Stone member";
+    return {
+      id: row.id,
+      workspace_id: row.workspace_id,
+      workspace_name: workspaceById.get(row.workspace_id)?.name || "Workspace",
+      inviter_name: inviterName,
+      inviter_email: inviter?.email || null,
+      role: row.role,
+      expires_at: row.expires_at,
+    };
+  }));
+  sendJson(res, 200, { success: true, invitations }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+route("POST", "/api/workspaces/invitations/accept-incoming", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const invitationId = String(body.invitation_id || "").trim();
+  if (!invitationId) throw new HttpError(400, "An invitation is required.");
+  const { data: invitation, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("id,workspace_id,email,allowed_emails,invitee_emails,role,expires_at,accepted_at,invited_by")
+    .eq("id", invitationId).maybeSingle();
+  if (error) throw dbError("workspace_invitations.incoming accept lookup", error);
+  if (!invitation || invitation.accepted_at || new Date(invitation.expires_at).getTime() <= Date.now()) {
+    throw new HttpError(404, "This invitation is no longer available.", "WORKSPACE_INVITATION_NOT_FOUND");
+  }
+  const email = normalizeEmail(user.email);
+  const invitedEmails = [
+    ...(Array.isArray(invitation.invitee_emails) ? invitation.invitee_emails : []),
+    ...(Array.isArray(invitation.allowed_emails) ? invitation.allowed_emails : []),
+    ...(invitation.email ? [invitation.email] : []),
+  ].map(normalizeEmail);
+  if (!invitedEmails.includes(email)) {
+    throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
+  }
+  const { error: memberError } = await supabaseAdmin.from("workspace_members").insert({
+    workspace_id: invitation.workspace_id,
+    user_id: user.id,
+    role: invitation.role,
+    invited_by: invitation.invited_by,
+  });
+  if (memberError && memberError.code !== "23505") throw dbError("workspace_members.accept incoming", memberError);
+  sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: invitation.role });
+}, { auth: true });
+
 route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const workspaceId = String(body.workspace_id || "");
