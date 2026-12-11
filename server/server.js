@@ -4801,6 +4801,37 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
   if (workspaceError) throw dbError("workspaces.list", workspaceError);
 
   const membersByWorkspace = {};
+  // Pending invitations may target an existing Stone account. Resolve those
+  // accounts once per request so the invitation list can show their real name
+  // and profile photo without exposing user data outside the invited workspace.
+  let pendingAuthProfilesPromise = null;
+  const getPendingAuthProfiles = async () => {
+    if (!pendingAuthProfilesPromise) {
+      pendingAuthProfilesPromise = (async () => {
+        const profiles = new Map();
+        const perPage = 1000;
+        let page = 1;
+        try {
+          while (true) {
+            const { data, error } = await supabaseAdmin.auth.admin.listUsers({ page, perPage });
+            if (error) throw error;
+            const users = Array.isArray(data?.users) ? data.users : [];
+            users.forEach((profile) => {
+              const email = normalizeEmail(profile?.email);
+              if (email) profiles.set(email, profile);
+            });
+            if (users.length < perPage) break;
+            page += 1;
+          }
+        } catch (error) {
+          console.warn("[Stone] Could not resolve profiles for pending workspace invitations:", error?.message || error);
+        }
+        return profiles;
+      })();
+    }
+    return pendingAuthProfilesPromise;
+  };
+
   await Promise.all((workspaces || []).map(async (workspace) => {
     const { data: rows, error: memberError } = await supabaseAdmin
       .from("workspace_members")
@@ -4833,7 +4864,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
     const acceptedEmails = new Set(
       acceptedMembers.map((member) => normalizeEmail(member.email)).filter(Boolean)
     );
-    const pendingMembers = (pendingInvites || []).flatMap((invite) => {
+    const pendingEmailEntries = (pendingInvites || []).flatMap((invite) => {
       const emails = Array.isArray(invite.invitee_emails) && invite.invitee_emails.length
         ? invite.invitee_emails
         : Array.isArray(invite.allowed_emails) && invite.allowed_emails.length
@@ -4841,15 +4872,28 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
           : invite.email ? [invite.email] : [];
       return emails
         .filter((email) => !acceptedEmails.has(normalizeEmail(email)))
-        .map((email) => ({
-          id: "pending-" + invite.id + "-" + email,
-          invitation_id: invite.id,
-          name: email.split("@")[0].replace(/[._-]+/g, " "),
-          email,
-          avatar_url: null,
-          role: invite.role,
-          pending: true,
-        }));
+        .map((email) => ({ invite, email }));
+    });
+    const pendingProfiles = pendingEmailEntries.length
+      ? await getPendingAuthProfiles()
+      : new Map();
+    const pendingMembers = pendingEmailEntries.map(({ invite, email }) => {
+      const profile = pendingProfiles.get(normalizeEmail(email));
+      const metadata = profile?.user_metadata || {};
+      const profileName = [
+        metadata.first_name,
+        metadata.last_name,
+      ].filter(Boolean).join(" ").trim()
+        || String(metadata.full_name || metadata.name || "").trim();
+      return {
+        id: "pending-" + invite.id + "-" + (profile?.id || email),
+        invitation_id: invite.id,
+        name: profileName || email.split("@")[0].replace(/[._-]+/g, " "),
+        email: profile?.email || email,
+        avatar_url: metadata.custom_avatar_url || metadata.avatar_url || metadata.picture || null,
+        role: invite.role,
+        pending: true,
+      };
     });
     membersByWorkspace[workspace.id] = [...acceptedMembers, ...pendingMembers];
   }));
