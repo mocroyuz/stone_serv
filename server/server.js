@@ -4865,6 +4865,49 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
   }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
 
+route("POST", "/api/workspaces/presence", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,kind")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (workspaceError) throw dbError("workspaces.presence lookup", workspaceError);
+  if (!workspace || workspace.kind !== "shared") {
+    throw new HttpError(404, "Shared workspace not found.");
+  }
+
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+
+  const lastSeenAt = new Date().toISOString();
+  const { error: upsertError } = await supabaseAdmin
+    .from("workspace_presence")
+    .upsert(
+      { workspace_id: workspaceId, user_id: user.id, last_seen_at: lastSeenAt },
+      { onConflict: "workspace_id,user_id" }
+    );
+  if (upsertError) throw dbError("workspace_presence.update", upsertError);
+
+  // Consider a member online while their workspace session has checked in
+  // during the last 75 seconds. The client refreshes this heartbeat every 20s.
+  const onlineSince = new Date(Date.now() - 75_000).toISOString();
+  const { data: onlineRows, error: onlineError } = await supabaseAdmin
+    .from("workspace_presence")
+    .select("user_id")
+    .eq("workspace_id", workspaceId)
+    .gte("last_seen_at", onlineSince);
+  if (onlineError) throw dbError("workspace_presence.list", onlineError);
+
+  sendJson(res, 200, {
+    success: true,
+    online_user_ids: [...new Set((onlineRows || []).map((row) => row.user_id))],
+    server_time: lastSeenAt,
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
 route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const requestedName = String(body.name || "").trim();
