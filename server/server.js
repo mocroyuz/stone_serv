@@ -4795,7 +4795,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
   }
   const { data: workspaces, error: workspaceError } = await supabaseAdmin
     .from("workspaces")
-    .select("id,name,kind,owner_id,created_at,updated_at")
+    .select("id,name,kind,owner_id,avatar_url,created_at,updated_at")
     .in("id", ids)
     .order("created_at", { ascending: true });
   if (workspaceError) throw dbError("workspaces.list", workspaceError);
@@ -4873,7 +4873,7 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
     : "Shared workspace")).slice(0, 80);
   const { data: existing, error: existingError } = await supabaseAdmin
     .from("workspaces")
-    .select("id,name,kind,owner_id")
+    .select("id,name,kind,owner_id,avatar_url")
     .eq("owner_id", user.id)
     .eq("kind", "shared")
     .maybeSingle();
@@ -4885,7 +4885,7 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const { data: workspace, error } = await supabaseAdmin
     .from("workspaces")
     .insert({ name, kind: "shared", owner_id: user.id })
-    .select("id,name,kind,owner_id")
+    .select("id,name,kind,owner_id,avatar_url")
     .single();
   if (error) {
     // A second tab/request may have created the shared workspace between the
@@ -4893,7 +4893,7 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
     if (error.code === "23505") {
       const { data: racedWorkspace, error: racedLookupError } = await supabaseAdmin
         .from("workspaces")
-        .select("id,name,kind,owner_id")
+        .select("id,name,kind,owner_id,avatar_url")
         .eq("owner_id", user.id)
         .eq("kind", "shared")
         .maybeSingle();
@@ -4927,10 +4927,74 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
     .from("workspaces")
     .update({ name, updated_at: new Date().toISOString() })
     .eq("id", workspaceId)
-    .select("id,name,kind,owner_id")
+    .select("id,name,kind,owner_id,avatar_url")
     .single();
   if (error) throw dbError("workspaces.rename", error);
   sendJson(res, 200, { success: true, workspace: data });
+}, { auth: true });
+
+route("POST", "/api/workspaces/avatar", async ({ req, res, user }) => {
+  enforce(limiterAccount, `workspace-avatar:${user.id}`);
+  let upload;
+  try {
+    upload = await parseMultipart(req, { fileField: "avatar", maxSize: MAX_AVATAR_SIZE });
+  } catch (error) {
+    if (error?.code === "FILE_TOO_LARGE") throw new HttpError(400, "Avatar is too large. Maximum size is 2 MB.");
+    if (error?.code === "NO_FILE") throw new HttpError(400, "No 'avatar' file was provided.");
+    throw new HttpError(400, "Could not read the uploaded team photo.");
+  }
+
+  const workspaceId = String(upload.fields?.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+
+  const sniffedType = sniffImageType(upload.buffer);
+  if (!sniffedType || !ALLOWED_AVATAR_TYPES.includes(sniffedType)) {
+    throw new HttpError(400, "Unsupported image format. Use PNG, JPEG, WebP or GIF.");
+  }
+
+  const { data: currentWorkspace, error: currentError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,avatar_url")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (currentError) throw dbError("workspaces.avatar.lookup", currentError);
+  if (!currentWorkspace) throw new HttpError(404, "Workspace not found.");
+
+  const storagePath = `workspaces/${workspaceId}/${crypto.randomUUID()}.${AVATAR_EXTENSIONS[sniffedType]}`;
+  const { error: storageError } = await supabaseAdmin.storage
+    .from(AVATAR_BUCKET)
+    .upload(storagePath, upload.buffer, {
+      contentType: sniffedType,
+      cacheControl: "31536000",
+      upsert: false,
+    });
+  if (storageError) throw storageError;
+
+  const { data: publicUrlData } = supabaseAdmin.storage.from(AVATAR_BUCKET).getPublicUrl(storagePath);
+  const avatarUrl = publicUrlData.publicUrl;
+  const { data: updatedWorkspace, error: updateError } = await supabaseAdmin
+    .from("workspaces")
+    .update({ avatar_url: avatarUrl, updated_at: new Date().toISOString() })
+    .eq("id", workspaceId)
+    .select("id,avatar_url")
+    .maybeSingle();
+
+  if (updateError || !updatedWorkspace) {
+    await supabaseAdmin.storage.from(AVATAR_BUCKET).remove([storagePath]).catch(() => {});
+    if (updateError) throw dbError("workspaces.avatar.update", updateError);
+    throw new HttpError(404, "Workspace not found.");
+  }
+
+  const previousPath = currentWorkspace.avatar_url
+    ? extractAvatarStoragePath(currentWorkspace.avatar_url)
+    : null;
+  if (previousPath?.startsWith(`workspaces/${workspaceId}/`) && previousPath !== storagePath) {
+    const { error: cleanupError } = await supabaseAdmin.storage.from(AVATAR_BUCKET).remove([previousPath]);
+    if (cleanupError) console.warn("[workspaces.avatar] Could not remove previous team photo:", cleanupError.message);
+  }
+
+  sendJson(res, 200, { success: true, workspace_id: workspaceId, avatar_url: avatarUrl });
 }, { auth: true });
 
 route("PATCH", "/api/workspaces/members/role", async ({ req, res, user }) => {
