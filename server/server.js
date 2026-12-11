@@ -5192,6 +5192,9 @@ route("POST", "/api/auth/login", async ({ req, res }) => {
       throw authAttemptRateLimitError(60);
     }
     if (error.status >= 500) throw dbError("auth.signInWithPassword", error);
+    if (error.code === "email_not_confirmed" || String(error.message || "").toLowerCase().includes("not confirmed")) {
+      throw new HttpError(403, "Please verify your email address before signing in. Check your inbox for the confirmation link.", "EMAIL_NOT_CONFIRMED");
+    }
     await recordAuthAttemptFailure(attemptKey);
     throw new HttpError(401, "Invalid email or password", "INVALID_CREDENTIALS");
   }
