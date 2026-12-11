@@ -4735,8 +4735,32 @@ async function personalWorkspaceId(userId) {
     .eq("kind", "personal")
     .maybeSingle();
   if (error) throw dbError("workspaces.personal", error);
-  if (!data?.id) throw new HttpError(409, "Your personal workspace has not been initialized.", "PERSONAL_WORKSPACE_MISSING");
-  return data.id;
+  if (data?.id) return data.id;
+  // Self-heal: the signup trigger may have been skipped (e.g. older accounts or a failed trigger).
+  const { data: userData } = await supabaseAdmin.auth.admin.getUserById(userId);
+  const u = userData?.user;
+  const meta = u?.user_metadata || {};
+  const name = (
+    [meta.first_name, meta.last_name].filter(Boolean).join(" ").trim() ||
+    String(u?.email || "").split("@")[0] ||
+    "Personal workspace"
+  ).slice(0, 80);
+  const { error: insertError } = await supabaseAdmin
+    .from("workspaces")
+    .insert({ name, kind: "personal", owner_id: userId });
+  if (insertError && insertError.code !== "23505") throw dbError("workspaces.personal.insert", insertError);
+  const { data: created, error: createError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id")
+    .eq("owner_id", userId)
+    .eq("kind", "personal")
+    .maybeSingle();
+  if (createError) throw dbError("workspaces.personal.create", createError);
+  if (!created?.id) throw new HttpError(409, "Your personal workspace has not been initialized.", "PERSONAL_WORKSPACE_MISSING");
+  await supabaseAdmin
+    .from("workspace_members")
+    .upsert({ workspace_id: created.id, user_id: userId, role: "Owner" }, { onConflict: "workspace_id,user_id", ignoreDuplicates: true });
+  return created.id;
 }
 
 async function resolveWorkspaceIdForUser(userId, requestedId) {
