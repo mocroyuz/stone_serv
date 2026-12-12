@@ -5155,6 +5155,30 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace: data });
 }, { auth: true });
 
+route("GET", "/api/workspaces/activity", async ({ res, url, user }) => {
+  const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const requestedLimit = Number(url.searchParams.get("limit") || 30);
+  const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, Math.trunc(requestedLimit))) : 30;
+  const { data, error } = await supabaseAdmin
+    .from("workspace_activity")
+    .select("id,actor_id,action,entity_type,entity_id,metadata,created_at")
+    .eq("workspace_id", workspaceId)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) throw dbError("workspace_activity.list", error);
+  const profiles = await getWorkspaceProfileMap((data || []).map((item) => item.actor_id));
+  sendJson(res, 200, {
+    success: true,
+    activity: (data || []).map((item) => ({
+      ...item,
+      actor_name: profiles.get(item.actor_id)?.name || "Stone",
+      actor_avatar_url: profiles.get(item.actor_id)?.avatar_url || null,
+    })),
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
 route("GET", "/api/workspaces/notifications", async ({ res, url, user }) => {
   const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
   if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
