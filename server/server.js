@@ -7307,6 +7307,42 @@ route(["PUT", "PATCH"], "/api/user/profile", async ({ req, res, user, token }) =
   }
   const { data, error } = await adminUpdateUser(user.id, { user_metadata: metadata });
   if (error) throw error;
+
+  // The personal workspace is initially named after its owner. Keep that
+  // default in sync when the owner changes their profile pseudo, but never
+  // overwrite a name that they have deliberately customized.
+  const profileNameChanged = body.firstName !== undefined || body.first_name !== undefined
+    || body.lastName !== undefined || body.last_name !== undefined;
+  if (profileNameChanged) {
+    const previousMetadata = user.user_metadata || {};
+    const previousDisplayName = [
+      previousMetadata.first_name,
+      previousMetadata.last_name,
+    ].filter(Boolean).join(" ").trim()
+      || String(user.email || "").split("@")[0]
+      || "Personal workspace";
+    const nextDisplayName = [
+      metadata.first_name,
+      metadata.last_name,
+    ].filter(Boolean).join(" ").trim()
+      || String(user.email || "").split("@")[0]
+      || "Personal workspace";
+    const previousName = previousDisplayName.slice(0, 80).trim();
+    const nextName = nextDisplayName.slice(0, 80).trim();
+
+    if (previousName && nextName && previousName !== nextName) {
+      const { error: workspaceNameError } = await supabaseAdmin
+        .from("workspaces")
+        .update({ name: nextName, updated_at: new Date().toISOString() })
+        .eq("owner_id", user.id)
+        .eq("kind", "personal")
+        .eq("name", previousName);
+      if (workspaceNameError) {
+        console.warn("[Stone] Could not sync personal workspace name after profile update:", workspaceNameError.message);
+      }
+    }
+  }
+
   sendJson(res, 200, { success: true, user: formatUser(data.user) });
 }, { auth: true });
 
