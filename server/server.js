@@ -5149,17 +5149,21 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
     .eq("owner_id", user.id);
   if (existingNamesError) throw dbError("workspaces.shared name lookup", existingNamesError);
 
+  const normalizeWorkspaceName = (value) => String(value || "")
+    .trim()
+    .replace(/\\s+\\((\\d+)\\)$/, "($1)")
+    .toLocaleLowerCase();
   const existingNames = new Set(
-    (existingWorkspaces || []).map((item) => String(item.name || "").trim().toLocaleLowerCase())
+    (existingWorkspaces || []).map((item) => normalizeWorkspaceName(item.name))
   );
   let name = baseName;
-  if (existingNames.has(name.toLocaleLowerCase())) {
+  if (existingNames.has(normalizeWorkspaceName(name))) {
     let suffix = 1;
     do {
       const suffixText = `(${suffix})`;
       name = `${baseName.slice(0, 80 - suffixText.length).trimEnd()}${suffixText}`;
       suffix += 1;
-    } while (existingNames.has(name.toLocaleLowerCase()));
+    } while (existingNames.has(normalizeWorkspaceName(name)));
   }
 
   const { data: workspace, error } = await supabaseAdmin
