@@ -4953,6 +4953,57 @@ route("POST", "/api/workspaces/presence", async ({ req, res, user }) => {
   }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
 
+route("POST", "/api/workspaces/leave", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+
+  const membership = await workspaceMembership(workspaceId, user.id);
+  if (!membership) {
+    throw new HttpError(403, "You are not a member of this workspace.", "WORKSPACE_FORBIDDEN");
+  }
+
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,kind,owner_id")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (workspaceError) throw dbError("workspaces.leave lookup", workspaceError);
+  if (!workspace || workspace.kind !== "shared") {
+    throw new HttpError(404, "Shared workspace not found.", "WORKSPACE_NOT_FOUND");
+  }
+  if (membership.role === "Owner" || workspace.owner_id === user.id) {
+    throw new HttpError(
+      403,
+      "The workspace owner cannot leave before transferring ownership.",
+      "WORKSPACE_OWNER_CANNOT_LEAVE"
+    );
+  }
+
+  const { error: presenceError } = await supabaseAdmin
+    .from("workspace_presence")
+    .delete()
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", user.id);
+  if (presenceError) {
+    console.warn("[workspaces.leave] Could not clear member presence:", presenceError.message);
+  }
+
+  const { data: removedMembership, error: removeError } = await supabaseAdmin
+    .from("workspace_members")
+    .delete()
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", user.id)
+    .select("workspace_id")
+    .maybeSingle();
+  if (removeError) throw dbError("workspace_members.leave", removeError);
+  if (!removedMembership) {
+    throw new HttpError(409, "Workspace membership was already removed.", "WORKSPACE_MEMBERSHIP_MISSING");
+  }
+
+  sendJson(res, 200, { success: true, workspace_id: workspaceId });
+}, { auth: true });
+
 route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const requestedName = String(body.name || "").trim();
