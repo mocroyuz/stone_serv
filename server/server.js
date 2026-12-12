@@ -5067,6 +5067,16 @@ route("POST", "/api/workspaces/leave", async ({ req, res, user }) => {
     throw new HttpError(409, "Workspace membership was already removed.", "WORKSPACE_MEMBERSHIP_MISSING");
   }
 
+  const { error: assignmentError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .update({ assigned_to: null })
+    .eq("workspace_id", workspaceId)
+    .eq("assigned_to", user.id);
+  if (assignmentError) console.warn("[workspaces.leave] Could not clear member post assignments:", assignmentError.message);
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_member_left", "member", user.id, {
+    role: membership.role,
+  });
+
   sendJson(res, 200, { success: true, workspace_id: workspaceId });
 }, { auth: true });
 
@@ -5344,6 +5354,12 @@ route("DELETE", "/api/workspaces/members", async ({ req, res, user }) => {
   const { error: presenceError } = await supabaseAdmin
     .from("workspace_presence").delete().eq("workspace_id", workspaceId).eq("user_id", memberId);
   if (presenceError) console.warn("[workspaces.members.remove] Could not clear presence:", presenceError.message);
+  const { error: assignmentError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .update({ assigned_to: null })
+    .eq("workspace_id", workspaceId)
+    .eq("assigned_to", memberId);
+  if (assignmentError) console.warn("[workspaces.members.remove] Could not clear post assignments:", assignmentError.message);
 
   await writeWorkspaceActivity(workspaceId, user.id, "workspace_member_removed", "member", memberId, {
     role: removed.role,
