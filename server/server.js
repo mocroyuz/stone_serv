@@ -5280,6 +5280,153 @@ route("POST", "/api/workspaces/avatar", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace_id: workspaceId, avatar_url: avatarUrl });
 }, { auth: true });
 
+route("DELETE", "/api/workspaces/members", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  const memberId = String(body.member_id || "").trim();
+  if (!workspaceId || !memberId) throw new HttpError(400, "A workspace and member are required.");
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  if (memberId === user.id) throw new HttpError(400, "Use Leave workspace to remove yourself.", "WORKSPACE_SELF_REMOVE_UNSUPPORTED");
+
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces").select("id,owner_id").eq("id", workspaceId).maybeSingle();
+  if (workspaceError) throw dbError("workspaces.members.remove workspace", workspaceError);
+  if (!workspace) throw new HttpError(404, "Workspace not found.", "WORKSPACE_NOT_FOUND");
+
+  const { data: target, error: targetError } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id,role")
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", memberId)
+    .maybeSingle();
+  if (targetError) throw dbError("workspace_members.remove lookup", targetError);
+  if (!target || target.user_id === workspace.owner_id || target.role === "Owner") {
+    throw new HttpError(403, "The workspace owner cannot be removed.", "WORKSPACE_OWNER_PROTECTED");
+  }
+  if (actor.role === "Admin" && target.role === "Admin") {
+    throw new HttpError(403, "Admins can remove Editors and Viewers only.", "WORKSPACE_ROLE_FORBIDDEN");
+  }
+
+  const { data: removed, error: removeError } = await supabaseAdmin
+    .from("workspace_members")
+    .delete()
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", memberId)
+    .select("user_id,role")
+    .maybeSingle();
+  if (removeError) throw dbError("workspace_members.remove", removeError);
+  if (!removed) throw new HttpError(404, "Workspace member not found.", "WORKSPACE_MEMBER_NOT_FOUND");
+
+  const { error: presenceError } = await supabaseAdmin
+    .from("workspace_presence").delete().eq("workspace_id", workspaceId).eq("user_id", memberId);
+  if (presenceError) console.warn("[workspaces.members.remove] Could not clear presence:", presenceError.message);
+
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_member_removed", "member", memberId, {
+    role: removed.role,
+  });
+  sendJson(res, 200, { success: true, member_id: memberId });
+}, { auth: true });
+
+route("DELETE", "/api/workspaces/invitations", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  const invitationId = String(body.invitation_id || "").trim();
+  if (!workspaceId || !invitationId) throw new HttpError(400, "A workspace and invitation are required.");
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  const { data: invitation, error: lookupError } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("id,role")
+    .eq("id", invitationId)
+    .eq("workspace_id", workspaceId)
+    .is("accepted_at", null)
+    .maybeSingle();
+  if (lookupError) throw dbError("workspace_invitations.revoke lookup", lookupError);
+  if (!invitation) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+  if (actor.role === "Admin" && invitation.role === "Admin") {
+    throw new HttpError(403, "Admins cannot revoke Admin invitations.", "WORKSPACE_ROLE_FORBIDDEN");
+  }
+  const { data, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .delete()
+    .eq("id", invitationId)
+    .eq("workspace_id", workspaceId)
+    .is("accepted_at", null)
+    .select("id,role")
+    .maybeSingle();
+  if (error) throw dbError("workspace_invitations.revoke", error);
+  if (!data) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_invitation_revoked", "invitation", data.id, {
+    role: data.role,
+  });
+  sendJson(res, 200, { success: true, invitation_id: data.id });
+}, { auth: true });
+
+route("POST", "/api/workspaces/transfer-ownership", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  const newOwnerId = String(body.new_owner_id || "").trim();
+  if (!workspaceId || !newOwnerId || newOwnerId === user.id) {
+    throw new HttpError(400, "A workspace and a different existing member are required.");
+  }
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner"]);
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces").select("id,owner_id,name").eq("id", workspaceId).maybeSingle();
+  if (workspaceError) throw dbError("workspaces.transfer lookup", workspaceError);
+  if (!workspace || workspace.owner_id !== user.id) {
+    throw new HttpError(403, "Only the current workspace owner can transfer ownership.", "WORKSPACE_OWNER_REQUIRED");
+  }
+  const { data: target, error: targetError } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id,role")
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", newOwnerId)
+    .maybeSingle();
+  if (targetError) throw dbError("workspace_members.transfer lookup", targetError);
+  if (!target || target.role === "Owner") {
+    throw new HttpError(400, "The new owner must be an existing workspace member.", "WORKSPACE_TRANSFER_TARGET_INVALID");
+  }
+
+  const { error: targetUpdateError } = await supabaseAdmin
+    .from("workspace_members").update({ role: "Owner" })
+    .eq("workspace_id", workspaceId).eq("user_id", newOwnerId);
+  if (targetUpdateError) throw dbError("workspace_members.transfer target", targetUpdateError);
+
+  const { error: actorUpdateError } = await supabaseAdmin
+    .from("workspace_members").update({ role: "Admin" })
+    .eq("workspace_id", workspaceId).eq("user_id", user.id);
+  if (actorUpdateError) {
+    await supabaseAdmin.from("workspace_members").update({ role: target.role })
+      .eq("workspace_id", workspaceId).eq("user_id", newOwnerId);
+    throw dbError("workspace_members.transfer previous owner", actorUpdateError);
+  }
+
+  const { error: workspaceUpdateError } = await supabaseAdmin
+    .from("workspaces").update({ owner_id: newOwnerId, updated_at: new Date().toISOString() })
+    .eq("id", workspaceId).eq("owner_id", user.id);
+  if (workspaceUpdateError) {
+    await supabaseAdmin.from("workspace_members").update({ role: "Owner" })
+      .eq("workspace_id", workspaceId).eq("user_id", user.id);
+    await supabaseAdmin.from("workspace_members").update({ role: target.role })
+      .eq("workspace_id", workspaceId).eq("user_id", newOwnerId);
+    throw dbError("workspaces.transfer update", workspaceUpdateError);
+  }
+
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_ownership_transferred", "workspace", workspaceId, {
+    previous_owner_id: user.id,
+    new_owner_id: newOwnerId,
+  });
+  await writeWorkspaceNotifications({
+    workspaceId,
+    actorId: user.id,
+    type: "workspace_ownership_transferred",
+    entityType: "workspace",
+    entityId: workspaceId,
+    message: "You are now the workspace owner.",
+    recipientIds: [newOwnerId],
+  });
+  sendJson(res, 200, { success: true, workspace_id: workspaceId, owner_id: newOwnerId });
+}, { auth: true });
+
 route("PATCH", "/api/workspaces/members/role", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const workspaceId = String(body.workspace_id || "");
@@ -5306,6 +5453,16 @@ route("PATCH", "/api/workspaces/members/role", async ({ req, res, user }) => {
     .eq("workspace_id", workspaceId)
     .eq("user_id", memberId);
   if (error) throw dbError("workspace_members.role update", error);
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_member_role_updated", "member", memberId, { role });
+  await writeWorkspaceNotifications({
+    workspaceId,
+    actorId: user.id,
+    type: "workspace_role_updated",
+    entityType: "member",
+    entityId: memberId,
+    message: "Your workspace role has been updated.",
+    recipientIds: [memberId],
+  });
   sendJson(res, 200, { success: true, member_id: memberId, role });
 }, { auth: true });
 
@@ -5331,6 +5488,7 @@ route("PATCH", "/api/workspaces/invitations/role", async ({ req, res, user }) =>
     .maybeSingle();
   if (error) throw dbError("workspace_invitations.role update", error);
   if (!data) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_invitation_role_updated", "invitation", data.id, { role: data.role });
   sendJson(res, 200, { success: true, invitation_id: data.id, role: data.role });
 }, { auth: true });
 
@@ -5463,6 +5621,23 @@ route("POST", "/api/workspaces/invitations/accept-incoming", async ({ req, res, 
     invited_by: invitation.invited_by,
   });
   if (memberError && memberError.code !== "23505") throw dbError("workspace_members.accept incoming", memberError);
+  if (!memberError) {
+    await writeWorkspaceActivity(invitation.workspace_id, user.id, "workspace_member_joined", "member", user.id, {
+      role: invitation.role,
+    });
+    const { data: teammates, error: teammatesError } = await supabaseAdmin
+      .from("workspace_members").select("user_id").eq("workspace_id", invitation.workspace_id).neq("user_id", user.id);
+    if (teammatesError) throw dbError("workspace_members.new member notifications", teammatesError);
+    await writeWorkspaceNotifications({
+      workspaceId: invitation.workspace_id,
+      actorId: user.id,
+      type: "workspace_member_joined",
+      entityType: "member",
+      entityId: user.id,
+      message: "A new member joined your workspace.",
+      recipientIds: (teammates || []).map((member) => member.user_id),
+    });
+  }
   sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: invitation.role });
 }, { auth: true });
 
@@ -5560,6 +5735,10 @@ route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
 
   const inviteUrl = APP_URL + "/#/invite?token=" + encodeURIComponent(token);
   const invitations = [{ ...data, invite_url: inviteUrl }];
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_invitations_sent", "invitation", data.id, {
+    role,
+    invitee_count: newEmails.length,
+  });
   sendJson(res, 201, {
     success: true,
     workspace,
@@ -5600,6 +5779,23 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
     });
   if (memberError && memberError.code !== "23505") {
     throw dbError("workspace_members.accept", memberError);
+  }
+  if (!memberError) {
+    await writeWorkspaceActivity(invitation.workspace_id, user.id, "workspace_member_joined", "member", user.id, {
+      role: invitation.role,
+    });
+    const { data: teammates, error: teammatesError } = await supabaseAdmin
+      .from("workspace_members").select("user_id").eq("workspace_id", invitation.workspace_id).neq("user_id", user.id);
+    if (teammatesError) throw dbError("workspace_members.new member notifications", teammatesError);
+    await writeWorkspaceNotifications({
+      workspaceId: invitation.workspace_id,
+      actorId: user.id,
+      type: "workspace_member_joined",
+      entityType: "member",
+      entityId: user.id,
+      message: "A new member joined your workspace.",
+      recipientIds: (teammates || []).map((member) => member.user_id),
+    });
   }
   sendJson(res, 200, { success: true, workspace_id: invitation.workspace_id, role: memberError?.code === "23505" ? "Existing member" : invitation.role });
 }, { auth: true });
