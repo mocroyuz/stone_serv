@@ -7780,7 +7780,7 @@ async function publishDueScheduledPosts() {
     .in("status", ["scheduled", "external"])
     .not("approval_status", "in", '("pending","changes_requested")')
     .lte("scheduled_at", nowIso)
-    .select("id,user_id,workspace_id,network,title");
+    .select("id,user_id,created_by,assigned_to,workspace_id,network,title");
   if (error) {
     console.warn("[posts] status refresh failed:", error.message);
   } else {
@@ -11300,7 +11300,16 @@ async function publishSocialScheduledPost(post) {
         last_error: null,
       }).eq("id", claimed.id);
       if (error) throw dbError("scheduled_posts mark " + post.network + " published", error);
-      await writeWorkspaceActivity(claimed.workspace_id, claimed.user_id, "post_published", "post", claimed.id, {
+      await writeWorkspaceNotifications({
+        workspaceId: claimed.workspace_id,
+        actorId: null,
+        type: "post_published",
+        entityType: "post",
+        entityId: claimed.id,
+        message: "Your scheduled post has been published.",
+        recipientIds: [claimed.user_id, claimed.created_by, claimed.assigned_to],
+      });
+      await writeWorkspaceActivity(claimed.workspace_id, null, "post_published", "post", claimed.id, {
         network: claimed.network,
         title: claimed.title || "",
         published_at: publishedAt,
