@@ -7775,12 +7775,23 @@ async function publishDueScheduledPosts() {
     try { await publishSocialScheduledPost(post); }
     catch (error) { console.warn("[social] scheduled publication failed:", post.id, error?.message || error); }
   }
-  const { error } = await supabaseAdmin.from("scheduled_posts")
+  const { data: newlyPublished, error } = await supabaseAdmin.from("scheduled_posts")
     .update({ status: "published", published_at: nowIso })
     .in("status", ["scheduled", "external"])
     .not("approval_status", "in", '("pending","changes_requested")')
-    .lte("scheduled_at", nowIso);
-  if (error) console.warn("[posts] status refresh failed:", error.message);
+    .lte("scheduled_at", nowIso)
+    .select("id,user_id,workspace_id,network,title");
+  if (error) {
+    console.warn("[posts] status refresh failed:", error.message);
+  } else {
+    for (const post of newlyPublished || []) {
+      await writeWorkspaceActivity(post.workspace_id, post.user_id, "post_published", "post", post.id, {
+        network: post.network,
+        title: post.title || "",
+        published_at: nowIso,
+      });
+    }
+  }
 }
 
 // ============================================================
@@ -10322,10 +10333,16 @@ async function publishThreadsScheduledPost(post) {
     if (!claimed) return null;
     try {
       const externalId = await publishThreadsPost(claimed);
+      const publishedAt = new Date().toISOString();
       const { error } = await supabaseAdmin.from("scheduled_posts").update({
-        status: "published", external_id: externalId, published_at: new Date().toISOString(), last_error: null,
+        status: "published", external_id: externalId, published_at: publishedAt, last_error: null,
       }).eq("id", claimed.id);
       if (error) throw dbError("scheduled_posts mark Threads published", error);
+      await writeWorkspaceActivity(claimed.workspace_id, claimed.user_id, "post_published", "post", claimed.id, {
+        network: claimed.network,
+        title: claimed.title || "",
+        published_at: publishedAt,
+      });
       return externalId;
     } catch (error) {
       await supabaseAdmin.from("scheduled_posts").update({
@@ -11257,13 +11274,19 @@ async function publishSocialScheduledPost(post) {
     if (!claimed) return null;
     try {
       const externalId = await publishSocialPost(claimed);
+      const publishedAt = new Date().toISOString();
       const { error } = await supabaseAdmin.from("scheduled_posts").update({
         status: "published",
         external_id: externalId || null,
-        published_at: new Date().toISOString(),
+        published_at: publishedAt,
         last_error: null,
       }).eq("id", claimed.id);
       if (error) throw dbError("scheduled_posts mark " + post.network + " published", error);
+      await writeWorkspaceActivity(claimed.workspace_id, claimed.user_id, "post_published", "post", claimed.id, {
+        network: claimed.network,
+        title: claimed.title || "",
+        published_at: publishedAt,
+      });
       return externalId;
     } catch (error) {
       await supabaseAdmin.from("scheduled_posts").update({
