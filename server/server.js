@@ -7340,6 +7340,22 @@ route(["PUT", "PATCH"], "/api/user/profile", async ({ req, res, user, token }) =
       if (workspaceNameError) {
         console.warn("[Stone] Could not sync personal workspace name after profile update:", workspaceNameError.message);
       }
+
+      // The first shared team is created with the owner's pseudo + " team".
+      // Update only that untouched default; explicitly renamed teams stay as-is.
+      const previousTeamName = `${previousName} team`.slice(0, 80).trim();
+      const nextTeamName = `${nextName} team`.slice(0, 80).trim();
+      if (previousTeamName && nextTeamName && previousTeamName !== nextTeamName) {
+        const { error: teamNameError } = await supabaseAdmin
+          .from("workspaces")
+          .update({ name: nextTeamName, updated_at: new Date().toISOString() })
+          .eq("owner_id", user.id)
+          .eq("kind", "shared")
+          .eq("name", previousTeamName);
+        if (teamNameError) {
+          console.warn("[Stone] Could not sync default team name after profile update:", teamNameError.message);
+        }
+      }
     }
   }
 
