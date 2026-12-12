@@ -5052,47 +5052,22 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const name = (requestedName || (user.user_metadata?.first_name
     ? user.user_metadata.first_name + "'s workspace"
     : "Shared workspace")).slice(0, 80);
-  const { data: existing, error: existingError } = await supabaseAdmin
-    .from("workspaces")
-    .select("id,name,kind,owner_id,avatar_url")
-    .eq("owner_id", user.id)
-    .eq("kind", "shared")
-    .maybeSingle();
-  if (existingError) throw dbError("workspaces.shared lookup", existingError);
-  if (existing) {
-    sendJson(res, 200, { success: true, workspace: existing, created: false });
-    return;
-  }
+
   const { data: workspace, error } = await supabaseAdmin
     .from("workspaces")
     .insert({ name, kind: "shared", owner_id: user.id })
     .select("id,name,kind,owner_id,avatar_url")
     .single();
-  if (error) {
-    // A second tab/request may have created the shared workspace between the
-    // lookup and insert. The unique owner/kind index makes this safe to recover.
-    if (error.code === "23505") {
-      const { data: racedWorkspace, error: racedLookupError } = await supabaseAdmin
-        .from("workspaces")
-        .select("id,name,kind,owner_id,avatar_url")
-        .eq("owner_id", user.id)
-        .eq("kind", "shared")
-        .maybeSingle();
-      if (racedLookupError) throw dbError("workspaces.shared race lookup", racedLookupError);
-      if (racedWorkspace) {
-        sendJson(res, 200, { success: true, workspace: racedWorkspace, created: false });
-        return;
-      }
-    }
-    throw dbError("workspaces.shared create", error);
-  }
+  if (error) throw dbError("workspaces.shared create", error);
+
   const { error: memberError } = await supabaseAdmin
     .from("workspace_members")
     .insert({ workspace_id: workspace.id, user_id: user.id, role: "Owner" });
   if (memberError) {
-    await supabaseAdmin.from("workspaces").delete().eq("id", workspace.id);
+    await supabaseAdmin.from("workspaces").delete().eq("id", workspace.id).eq("owner_id", user.id);
     throw dbError("workspace_members.owner create", memberError);
   }
+
   sendJson(res, 201, { success: true, workspace: { ...workspace, role: "Owner", members: [] }, created: true });
 }, { auth: true });
 
