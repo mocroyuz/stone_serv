@@ -7503,6 +7503,7 @@ async function publishDueScheduledPosts() {
   const { error } = await supabaseAdmin.from("scheduled_posts")
     .update({ status: "published", published_at: nowIso })
     .in("status", ["scheduled", "external"])
+    .not("approval_status", "in", '("pending","changes_requested")')
     .lte("scheduled_at", nowIso);
   if (error) console.warn("[posts] status refresh failed:", error.message);
 }
