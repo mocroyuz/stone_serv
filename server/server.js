@@ -2575,8 +2575,17 @@ async function assertChannelConnectionAllowed(user, provider) {
   const targetTable = CHANNEL_ACCOUNT_TABLES[provider];
   if (!targetTable) return;
 
-  // Read trusted app_metadata from Auth instead of relying on a potentially stale JWT.
-  const metadata = await getAppMetadata(user.id);
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces")
+    .select("owner_id")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (workspaceError) throw dbError("workspaces.channel entitlement lookup", workspaceError);
+  const billingOwnerId = workspace?.owner_id || user.id;
+
+  // The workspace owner’s current plan applies to the whole workspace.
+  // Read trusted app_metadata rather than relying on a potentially stale JWT.
+  const metadata = await getAppMetadata(billingOwnerId);
   const subscription = metadata.subscription || {};
   const isActive = ["active", "trialing"].includes(String(subscription.status || ""));
   const planKey = isActive
@@ -2594,8 +2603,8 @@ async function assertChannelConnectionAllowed(user, provider) {
     Object.entries(CHANNEL_ACCOUNT_TABLES).map(async ([key, table]) => {
       let query = supabaseAdmin
         .from(table)
-        .select("user_id", { count: "exact", head: true })
-        .eq("user_id", user.id);
+        .select("workspace_id", { count: "exact", head: true })
+        .eq("workspace_id", workspaceId);
       if (table === "social_accounts") query = query.eq("provider", key);
       const { count, error } = await query;
       if (error) throw dbError(`${table} channel entitlement check`, error);
