@@ -5156,7 +5156,7 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   if (existingNames.has(name.toLocaleLowerCase())) {
     let suffix = 1;
     do {
-      const suffixText = ` (${suffix})`;
+      const suffixText = `(${suffix})`;
       name = `${baseName.slice(0, 80 - suffixText.length).trimEnd()}${suffixText}`;
       suffix += 1;
     } while (existingNames.has(name.toLocaleLowerCase()));
