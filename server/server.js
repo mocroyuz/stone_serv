@@ -5004,8 +5004,9 @@ route("POST", "/api/workspaces/leave", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace_id: workspaceId });
 }, { auth: true });
 
-route("DELETE", "/api/workspaces/:workspaceId", async ({ req, res, user, params }) => {
-  const workspaceId = String(params?.workspaceId || "").trim();
+route("DELETE", "/api/workspaces", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
   if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
 
   const { data: workspace, error: workspaceError } = await supabaseAdmin
