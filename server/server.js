@@ -54,6 +54,12 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createServer } from "node:http";
+import {
+  APPROVER_ROLES,
+  WORKSPACE_PERMISSIONS,
+  isWorkspaceScopedPath,
+  workspaceRoutePermission,
+} from "./workspacePermissions.js";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
@@ -4792,6 +4798,59 @@ async function requireWorkspaceRole(workspaceId, userId, allowedRoles) {
   return membership;
 }
 
+async function assertWorkspacePermission(workspaceId, userId, permission) {
+  const { role } = await requireWorkspaceRole(workspaceId, userId, WORKSPACE_PERMISSIONS[permission]);
+  if (permission !== "publish" || APPROVER_ROLES.includes(role)) return;
+  const { data: workspace, error } = await supabaseAdmin
+    .from("workspaces")
+    .select("require_post_approval")
+    .eq("id", workspaceId)
+    .single();
+  if (error) throw dbError("workspaces.publish approval setting", error);
+  if (workspace?.require_post_approval) {
+    throw new HttpError(
+      403,
+      "This workspace requires approval. Ask an Owner or Admin to publish this post, or save it as a draft.",
+      "WORKSPACE_APPROVAL_REQUIRED"
+    );
+  }
+}
+
+// Retire une adresse des invitations d'un espace (refus, départ, exclusion).
+// Une liste d'autorisation vide signifie « toute personne ayant le lien » :
+// une invitation privée qui perd son dernier destinataire doit donc être supprimée.
+async function withdrawInvitationEmail(workspaceId, rawEmail) {
+  const email = normalizeEmail(rawEmail);
+  if (!email) return;
+  const { data, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("id,email,allowed_emails,invitee_emails")
+    .eq("workspace_id", workspaceId);
+  if (error) throw dbError("workspace_invitations.withdraw lookup", error);
+
+  for (const invitation of data || []) {
+    const allowed = Array.isArray(invitation.allowed_emails) ? invitation.allowed_emails : [];
+    const invitees = Array.isArray(invitation.invitee_emails) ? invitation.invitee_emails : [];
+    const legacy = invitation.email ? normalizeEmail(invitation.email) : "";
+    const isRecipient = legacy === email
+      || [...allowed, ...invitees].some((value) => normalizeEmail(value) === email);
+    if (!isRecipient) continue;
+
+    const nextAllowed = allowed.filter((value) => normalizeEmail(value) !== email);
+    const wasPrivate = allowed.length > 0 || Boolean(legacy);
+    const staysPrivate = nextAllowed.length > 0 || Boolean(legacy && legacy !== email);
+    const table = supabaseAdmin.from("workspace_invitations");
+    const { error: writeError } = wasPrivate && !staysPrivate
+      ? await table.delete().eq("id", invitation.id)
+      : await table.update({
+          allowed_emails: nextAllowed,
+          invitee_emails: invitees.filter((value) => normalizeEmail(value) !== email),
+          ...(legacy === email ? { email: null } : {}),
+        }).eq("id", invitation.id);
+    if (writeError) throw dbError("workspace_invitations.withdraw", writeError);
+  }
+}
+
 async function writeWorkspaceActivity(workspaceId, actorId, action, entityType, entityId = null, metadata = {}) {
   try {
     const { error } = await supabaseAdmin.from("workspace_activity").insert({
@@ -5065,6 +5124,9 @@ route("POST", "/api/workspaces/leave", async ({ req, res, user }) => {
   if (presenceError) {
     console.warn("[workspaces.leave] Could not clear member presence:", presenceError.message);
   }
+
+  // Avant de retirer l'accès : une ancienne invitation ne doit pas le rouvrir.
+  await withdrawInvitationEmail(workspaceId, user.email);
 
   const { data: removedMembership, error: removeError } = await supabaseAdmin
     .from("workspace_members")
@@ -5378,6 +5440,10 @@ route("DELETE", "/api/workspaces/members", async ({ req, res, user }) => {
     throw new HttpError(403, "Admins can remove Editors and Viewers only.", "WORKSPACE_ROLE_FORBIDDEN");
   }
 
+  const { data: removedUser, error: removedUserError } = await supabaseAdmin.auth.admin.getUserById(memberId);
+  if (removedUserError) throw dbError("workspace_members.remove profile", removedUserError);
+  await withdrawInvitationEmail(workspaceId, removedUser?.user?.email);
+
   const { data: removed, error: removeError } = await supabaseAdmin
     .from("workspace_members")
     .delete()
@@ -5651,22 +5717,7 @@ route("POST", "/api/workspaces/invitations/decline", async ({ req, res, user }) 
     throw new HttpError(409, "You are already a member of this workspace.", "WORKSPACE_ALREADY_MEMBER");
   }
 
-  const { data: declined, error: declineError } = await supabaseAdmin
-    .from("workspace_invitations")
-    .update({
-      invitee_emails: inviteeEmails.filter((value) => normalizeEmail(value) !== email),
-      allowed_emails: allowedEmails.filter((value) => normalizeEmail(value) !== email),
-      ...(legacyEmail === email ? { email: null } : {}),
-    })
-    .eq("id", invitationId)
-    .is("accepted_at", null)
-    .select("id")
-    .maybeSingle();
-  if (declineError) throw dbError("workspace_invitations.decline update", declineError);
-  if (!declined) {
-    throw new HttpError(409, "This invitation has already been handled.", "WORKSPACE_INVITATION_ALREADY_HANDLED");
-  }
-
+  await withdrawInvitationEmail(invitation.workspace_id, email);
   sendJson(res, 200, { success: true, invitation_id: invitationId });
 }, { auth: true });
 
@@ -11952,10 +12003,7 @@ const server = createServer(async (req, res) => {
       }
       // Workspace selection is untrusted client input: resolve it through
       // the membership table before exposing it to any authenticated route.
-      const workspaceScopedRequest =
-        /^\/api\/(posts|tags|groups|saved-replies|ideas)(\/|$)/.test(pathname) ||
-        /^\/api\/(tiktok|pinterest|youtube|google-drive|google-photos|canva|dropbox|instagram|threads|facebook|linkedin|x|bluesky|mastodon)(\/|$)/.test(pathname) ||
-        /(?:oauth|connect|disconnect|social-account|channels?)/i.test(pathname);
+      const workspaceScopedRequest = isWorkspaceScopedPath(pathname);
       ctx.user = user;
       ctx.token = token;
 
@@ -11977,6 +12025,9 @@ const server = createServer(async (req, res) => {
         : null;
       if (workspaceId) ctx.user = { ...user, workspace_id: workspaceId };
       ctx.workspaceId = workspaceId;
+
+      const permission = workspaceRoutePermission(req.method, pathname);
+      if (permission) await assertWorkspacePermission(workspaceId, user.id, permission);
     }
 
     await workspaceRequestContext.run(
