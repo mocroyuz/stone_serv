@@ -5151,7 +5151,7 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
 
   const normalizeWorkspaceName = (value) => String(value || "")
     .trim()
-    .replace(/\\s+\\((\\d+)\\)$/, "($1)")
+    .replace(/\s+\((\d+)\)$/, "($1)")
     .toLocaleLowerCase();
   const existingNames = new Set(
     (existingWorkspaces || []).map((item) => normalizeWorkspaceName(item.name))
