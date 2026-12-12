@@ -5136,9 +5136,31 @@ route("DELETE", "/api/workspaces", async ({ req, res, user }) => {
 route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const requestedName = String(body.name || "").trim();
-  const name = (requestedName || (user.user_metadata?.first_name
+  const baseName = (requestedName || (user.user_metadata?.first_name
     ? user.user_metadata.first_name + "'s workspace"
     : "Shared workspace")).slice(0, 80);
+
+  // Keep workspace names readable and predictable for one account. If the
+  // requested name is already in use, append (1), (2), ... without overwriting
+  // or silently reusing an existing workspace.
+  const { data: existingWorkspaces, error: existingNamesError } = await supabaseAdmin
+    .from("workspaces")
+    .select("name")
+    .eq("owner_id", user.id);
+  if (existingNamesError) throw dbError("workspaces.shared name lookup", existingNamesError);
+
+  const existingNames = new Set(
+    (existingWorkspaces || []).map((item) => String(item.name || "").trim().toLocaleLowerCase())
+  );
+  let name = baseName;
+  if (existingNames.has(name.toLocaleLowerCase())) {
+    let suffix = 1;
+    do {
+      const suffixText = ` (${suffix})`;
+      name = `${baseName.slice(0, 80 - suffixText.length).trimEnd()}${suffixText}`;
+      suffix += 1;
+    } while (existingNames.has(name.toLocaleLowerCase()));
+  }
 
   const { data: workspace, error } = await supabaseAdmin
     .from("workspaces")
