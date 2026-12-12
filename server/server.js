@@ -2570,6 +2570,8 @@ const CHANNEL_ACCOUNT_TABLES = {
 };
 
 async function assertChannelConnectionAllowed(user, provider) {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
   const targetTable = CHANNEL_ACCOUNT_TABLES[provider];
   if (!targetTable) return;
 
@@ -8525,6 +8527,7 @@ route("GET", "/api/tiktok/status", async ({ res, url, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/tiktok/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getTikTokAccount(user.id);
   if (account) {
     if (account.access_token) {
@@ -8897,6 +8900,7 @@ route("GET", "/api/pinterest/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/pinterest/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const { error } = await supabaseAdmin.from("pinterest_accounts").delete().eq("workspace_id", user.workspace_id);
   if (error) throw error;
   sendJson(res, 200, { success: true });
@@ -9023,6 +9027,7 @@ route("GET", "/api/youtube/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/youtube/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getYouTubeAccount(user.id);
   if (account) {
     const tokenToRevoke = account.refresh_token || account.access_token;
@@ -9476,6 +9481,7 @@ route("GET", "/api/googledrive/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/googledrive/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getGDriveAccount(user.id);
   if (account) {
     const tokenToRevoke = account.refresh_token || account.access_token;
@@ -9629,6 +9635,7 @@ route("GET", "/api/googlephotos/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/googlephotos/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getGPhotosAccount(user.id);
   if (account) {
     const tokenToRevoke = account.refresh_token || account.access_token;
@@ -9806,6 +9813,7 @@ route("GET", "/api/canva/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/canva/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getCanvaAccount(user.id);
   if (account) {
     const tokenToRevoke = account.refresh_token || account.access_token;
@@ -9992,6 +10000,7 @@ route("GET", "/api/dropbox/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/dropbox/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   const account = await getDropboxAccount(user.id);
   if (account) {
     try {
@@ -10445,6 +10454,7 @@ route("GET", "/api/threads/status", async ({ res, user }) => {
 }, { auth: true });
 
 route("DELETE", "/api/threads/disconnect", async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
   // Threads Login does not document a token-revocation endpoint in its API
   // collection. Remove the local encrypted credential; the user can also
   // revoke the app from Threads account permissions.
@@ -10818,6 +10828,7 @@ route(
   "DELETE",
   "/api/instagram/disconnect",
   async ({ res, user }) => {
+  await requireWorkspaceRole(user.workspace_id || await personalWorkspaceId(user.id), user.id, ["Owner", "Admin"]);
     const account = await getInstagramAccount(user.id);
     if (account?.access_token) {
       try {
