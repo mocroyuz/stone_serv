@@ -4781,6 +4781,72 @@ async function requireWorkspaceRole(workspaceId, userId, allowedRoles) {
   return membership;
 }
 
+async function writeWorkspaceActivity(workspaceId, actorId, action, entityType, entityId = null, metadata = {}) {
+  try {
+    const { error } = await supabaseAdmin.from("workspace_activity").insert({
+      workspace_id: workspaceId,
+      actor_id: actorId || null,
+      action,
+      entity_type: entityType,
+      entity_id: entityId || null,
+      metadata: metadata && typeof metadata === "object" ? metadata : {},
+    });
+    if (error) console.warn("[workspace.activity] Could not write activity:", error.message);
+  } catch (error) {
+    console.warn("[workspace.activity] Could not write activity:", error?.message || error);
+  }
+}
+
+async function writeWorkspaceNotifications({
+  workspaceId,
+  actorId,
+  type,
+  entityType,
+  entityId = null,
+  message,
+  recipientIds = [],
+}) {
+  const recipients = [...new Set((recipientIds || []).filter((id) => id && id !== actorId))];
+  if (!recipients.length) return;
+  const rows = recipients.map((recipientId) => ({
+    workspace_id: workspaceId,
+    recipient_id: recipientId,
+    actor_id: actorId || null,
+    notification_type: type,
+    entity_type: entityType,
+    entity_id: entityId || null,
+    message: String(message || "Workspace update").slice(0, 240),
+  }));
+  try {
+    const { error } = await supabaseAdmin.from("workspace_notifications").insert(rows);
+    if (error) console.warn("[workspace.notifications] Could not write notifications:", error.message);
+  } catch (error) {
+    console.warn("[workspace.notifications] Could not write notifications:", error?.message || error);
+  }
+}
+
+async function getWorkspaceProfileMap(userIds) {
+  const ids = [...new Set((userIds || []).filter(Boolean))];
+  const entries = await Promise.all(ids.map(async (id) => {
+    try {
+      const { data, error } = await supabaseAdmin.auth.admin.getUserById(id);
+      if (error || !data?.user) return [id, { name: "Stone member", avatar_url: null }];
+      const profile = data.user;
+      const metadata = profile.user_metadata || {};
+      const fullName = [metadata.first_name, metadata.last_name].filter(Boolean).join(" ").trim()
+        || String(metadata.full_name || metadata.name || "").trim();
+      return [id, {
+        name: fullName || profile.email?.split("@")[0] || "Stone member",
+        avatar_url: metadata.custom_avatar_url || metadata.avatar_url || metadata.picture || null,
+      }];
+    } catch {
+      return [id, { name: "Stone member", avatar_url: null }];
+    }
+  }));
+  return new Map(entries);
+}
+
+
 route("GET", "/api/workspaces", async ({ res, user }) => {
   const { data: memberships, error } = await supabaseAdmin
     .from("workspace_members")
@@ -4795,7 +4861,7 @@ route("GET", "/api/workspaces", async ({ res, user }) => {
   }
   const { data: workspaces, error: workspaceError } = await supabaseAdmin
     .from("workspaces")
-    .select("id,name,kind,owner_id,avatar_url,created_at,updated_at")
+    .select("id,name,kind,owner_id,avatar_url,require_post_approval,created_at,updated_at")
     .in("id", ids)
     .order("created_at", { ascending: true });
   if (workspaceError) throw dbError("workspaces.list", workspaceError);
@@ -5055,8 +5121,8 @@ route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
 
   const { data: workspace, error } = await supabaseAdmin
     .from("workspaces")
-    .insert({ name, kind: "shared", owner_id: user.id })
-    .select("id,name,kind,owner_id,avatar_url")
+    .insert({ name, kind: "shared", owner_id: user.id, require_post_approval: true })
+    .select("id,name,kind,owner_id,avatar_url,require_post_approval")
     .single();
   if (error) throw dbError("workspaces.shared create", error);
 
@@ -5087,6 +5153,67 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
     .single();
   if (error) throw dbError("workspaces.rename", error);
   sendJson(res, 200, { success: true, workspace: data });
+}, { auth: true });
+
+route("GET", "/api/workspaces/notifications", async ({ res, url, user }) => {
+  const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const { data, error } = await supabaseAdmin
+    .from("workspace_notifications")
+    .select("id,actor_id,notification_type,entity_type,entity_id,message,read_at,created_at")
+    .eq("workspace_id", workspaceId)
+    .eq("recipient_id", user.id)
+    .order("created_at", { ascending: false })
+    .limit(50);
+  if (error) throw dbError("workspace_notifications.list", error);
+  const profiles = await getWorkspaceProfileMap((data || []).map((item) => item.actor_id));
+  sendJson(res, 200, {
+    success: true,
+    notifications: (data || []).map((item) => ({
+      ...item,
+      actor_name: profiles.get(item.actor_id)?.name || "Stone",
+      actor_avatar_url: profiles.get(item.actor_id)?.avatar_url || null,
+    })),
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+route("PATCH", "/api/workspaces/notifications/read", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  const notificationId = body.notification_id ? String(body.notification_id) : null;
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  let query = supabaseAdmin.from("workspace_notifications")
+    .update({ read_at: new Date().toISOString() })
+    .eq("workspace_id", workspaceId)
+    .eq("recipient_id", user.id)
+    .is("read_at", null);
+  if (notificationId) query = query.eq("id", notificationId);
+  const { error } = await query;
+  if (error) throw dbError("workspace_notifications.read", error);
+  sendJson(res, 200, { success: true });
+}, { auth: true });
+
+route("PATCH", "/api/workspaces/settings", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId || typeof body.require_post_approval !== "boolean") {
+    throw new HttpError(400, "A workspace and a valid approval setting are required.");
+  }
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+  const { data, error } = await supabaseAdmin
+    .from("workspaces")
+    .update({ require_post_approval: body.require_post_approval, updated_at: new Date().toISOString() })
+    .eq("id", workspaceId)
+    .select("id,require_post_approval")
+    .maybeSingle();
+  if (error) throw dbError("workspaces.settings.update", error);
+  if (!data) throw new HttpError(404, "Workspace not found.", "WORKSPACE_NOT_FOUND");
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_approval_setting_updated", "workspace", workspaceId, {
+    require_post_approval: data.require_post_approval,
+  });
+  sendJson(res, 200, { success: true, require_post_approval: data.require_post_approval });
 }, { auth: true });
 
 route("POST", "/api/workspaces/avatar", async ({ req, res, user }) => {
@@ -6944,7 +7071,18 @@ async function createPost({ req, res, user }) {
     requestContext.userId = user.id;
     requestContext.workspaceId = workspaceId;
   }
-  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const actorMembership = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const { data: workspaceSettings, error: workspaceSettingsError } = await supabaseAdmin
+    .from("workspaces")
+    .select("require_post_approval")
+    .eq("id", workspaceId)
+    .single();
+  if (workspaceSettingsError) throw dbError("workspaces.post approval setting", workspaceSettingsError);
+  const approvalStatus = workspaceSettings?.require_post_approval
+    && actorMembership.role === "Editor"
+    && data.scheduleMode !== "save_in_folder"
+      ? "pending"
+      : "not_required";
   const external = Array.isArray(data.externalNetworks) ? data.externalNetworks : [];
   const networks = [...new Set([
     ...(Array.isArray(data.networks) ? data.networks : []),
@@ -7009,6 +7147,10 @@ async function createPost({ req, res, user }) {
       : shared;
     rows.push({
       user_id: userId,
+      created_by: userId,
+      assigned_to: null,
+      approval_status: approvalStatus,
+      approval_requested_at: approvalStatus === "pending" ? new Date().toISOString() : null,
       workspace_id: user.workspace_id || await personalWorkspaceId(userId),
       network,
       channel_key: channelKeys[network] ?? null,
@@ -7031,8 +7173,35 @@ async function createPost({ req, res, user }) {
     .insert(rows)
     .select();
   if (error) throw dbError("scheduled_posts.insert", error);
+  for (const post of inserted || []) {
+    await writeWorkspaceActivity(workspaceId, userId, "post_created", "post", post.id, {
+      network: post.network,
+      title: post.title || "",
+      approval_status: post.approval_status || "not_required",
+    });
+  }
+  if (approvalStatus === "pending") {
+    const { data: approvers, error: approverError } = await supabaseAdmin
+      .from("workspace_members")
+      .select("user_id")
+      .eq("workspace_id", workspaceId)
+      .in("role", ["Owner", "Admin"]);
+    if (approverError) throw dbError("workspace_members.approvers", approverError);
+    const recipients = (approvers || []).map((member) => member.user_id);
+    for (const post of inserted || []) {
+      await writeWorkspaceNotifications({
+        workspaceId,
+        actorId: userId,
+        type: "post_approval_requested",
+        entityType: "post",
+        entityId: post.id,
+        message: "A post is waiting for your approval.",
+        recipientIds: recipients,
+      });
+    }
+  }
   if (data.scheduleMode === "now") {
-    for (const post of (inserted || []).filter((item) => item.network === "threads" && item.status === "external")) {
+    for (const post of (inserted || []).filter((item) => item.network === "threads" && item.status === "external" && item.approval_status !== "pending")) {
       // Une vidéo peut demander jusqu'à 2 minutes de traitement chez Threads :
       // on publie en arrière-plan pour ne pas dépasser le délai de la requête
       // (la tâche périodique reprend le post s'il n'a pas pu partir).
@@ -7048,7 +7217,7 @@ async function createPost({ req, res, user }) {
         post.published_at = new Date().toISOString();
       }
     }
-    for (const post of (inserted || []).filter((item) => SOCIAL_MANAGED_PROVIDERS.includes(item.network) && item.status === "external")) {
+    for (const post of (inserted || []).filter((item) => SOCIAL_MANAGED_PROVIDERS.includes(item.network) && item.status === "external" && item.approval_status !== "pending")) {
       const externalId = await publishSocialScheduledPost(post);
       if (externalId) {
         post.status = "published";
@@ -7059,6 +7228,221 @@ async function createPost({ req, res, user }) {
   }
   sendJson(res, 200, { success: true, posts: inserted });
 }
+
+route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const postId = String(url.searchParams.get("post_id") || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
+    throw new HttpError(400, "A valid post id is required.", "POST_ID_REQUIRED");
+  }
+  const { data: post, error: postError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .select("id,user_id,created_by,assigned_to,approval_status,approval_requested_at,approved_by,approved_at,network,title,content,scheduled_at,status")
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (postError) throw dbError("scheduled_posts.collaboration", postError);
+  if (!post) throw new HttpError(404, "Post not found in this workspace.", "POST_NOT_FOUND");
+
+  const [commentsResult, activityResult] = await Promise.all([
+    supabaseAdmin.from("workspace_post_comments")
+      .select("id,post_id,author_id,content,created_at,updated_at")
+      .eq("workspace_id", workspaceId)
+      .eq("post_id", postId)
+      .order("created_at", { ascending: true })
+      .limit(100),
+    supabaseAdmin.from("workspace_activity")
+      .select("id,actor_id,action,metadata,created_at")
+      .eq("workspace_id", workspaceId)
+      .eq("entity_type", "post")
+      .eq("entity_id", postId)
+      .order("created_at", { ascending: false })
+      .limit(30),
+  ]);
+  if (commentsResult.error) throw dbError("workspace_post_comments.list", commentsResult.error);
+  if (activityResult.error) throw dbError("workspace_activity.post list", activityResult.error);
+
+  const profileIds = [
+    post.user_id, post.created_by, post.assigned_to, post.approved_by,
+    ...(commentsResult.data || []).map((item) => item.author_id),
+    ...(activityResult.data || []).map((item) => item.actor_id),
+  ];
+  const profiles = await getWorkspaceProfileMap(profileIds);
+  const profile = (id) => profiles.get(id) || { name: "Stone member", avatar_url: null };
+
+  sendJson(res, 200, {
+    success: true,
+    post: {
+      ...post,
+      created_by: post.created_by || post.user_id,
+      approval_status: post.approval_status || "not_required",
+    },
+    comments: (commentsResult.data || []).map((item) => ({
+      ...item,
+      author_name: profile(item.author_id).name,
+      author_avatar_url: profile(item.author_id).avatar_url,
+    })),
+    activity: (activityResult.data || []).map((item) => ({
+      ...item,
+      actor_name: profile(item.actor_id).name,
+      actor_avatar_url: profile(item.actor_id).avatar_url,
+    })),
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  const body = await getJsonBody(req);
+  const postId = String(body.post_id || "").trim();
+  const action = String(body.action || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
+    throw new HttpError(400, "A valid post id is required.", "POST_ID_REQUIRED");
+  }
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const { data: post, error: postError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .select("id,user_id,created_by,assigned_to,approval_status,title,network")
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (postError) throw dbError("scheduled_posts.collaboration lookup", postError);
+  if (!post) throw new HttpError(404, "Post not found in this workspace.", "POST_NOT_FOUND");
+
+  let patch = {};
+  let activityAction = "";
+  let notificationType = "";
+  let notificationMessage = "";
+  let recipients = [];
+
+  if (action === "assign") {
+    if (!["Owner", "Admin", "Editor"].includes(actor.role)) {
+      throw new HttpError(403, "Your role cannot assign posts.", "WORKSPACE_ROLE_FORBIDDEN");
+    }
+    const assignedTo = body.assigned_to ? String(body.assigned_to) : null;
+    if (assignedTo) {
+      const targetMembership = await workspaceMembership(workspaceId, assignedTo);
+      if (!targetMembership) throw new HttpError(400, "The assignee must be a member of this workspace.", "POST_ASSIGNEE_INVALID");
+    }
+    patch = { assigned_to: assignedTo };
+    activityAction = "post_assigned";
+    notificationType = "post_assigned";
+    notificationMessage = "A post has been assigned to you.";
+    recipients = assignedTo ? [assignedTo] : [];
+  } else if (action === "request_approval") {
+    if (!["Owner", "Admin", "Editor"].includes(actor.role)) {
+      throw new HttpError(403, "Your role cannot request approval.", "WORKSPACE_ROLE_FORBIDDEN");
+    }
+    patch = {
+      approval_status: "pending",
+      approval_requested_at: new Date().toISOString(),
+      approved_by: null,
+      approved_at: null,
+    };
+    activityAction = "post_approval_requested";
+    notificationType = "post_approval_requested";
+    notificationMessage = "A post is waiting for your approval.";
+    const { data: approvers, error: approverError } = await supabaseAdmin
+      .from("workspace_members").select("user_id").eq("workspace_id", workspaceId).in("role", ["Owner", "Admin"]);
+    if (approverError) throw dbError("workspace_members.approvers", approverError);
+    recipients = (approvers || []).map((member) => member.user_id);
+  } else if (action === "approve" || action === "request_changes") {
+    if (!["Owner", "Admin"].includes(actor.role)) {
+      throw new HttpError(403, "Only an Owner or Admin can review posts.", "WORKSPACE_APPROVAL_FORBIDDEN");
+    }
+    if (action === "approve") {
+      patch = { approval_status: "approved", approved_by: user.id, approved_at: new Date().toISOString() };
+      activityAction = "post_approved";
+      notificationType = "post_approved";
+      notificationMessage = "Your post has been approved.";
+    } else {
+      patch = { approval_status: "changes_requested", approved_by: null, approved_at: null };
+      activityAction = "post_changes_requested";
+      notificationType = "post_changes_requested";
+      notificationMessage = "Changes have been requested on your post.";
+    }
+    recipients = [post.created_by || post.user_id, post.assigned_to].filter(Boolean);
+  } else {
+    throw new HttpError(400, "Unsupported collaboration action.", "POST_COLLABORATION_ACTION_INVALID");
+  }
+
+  const { data: updated, error: updateError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .update(patch)
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .select("id,user_id,created_by,assigned_to,approval_status,approval_requested_at,approved_by,approved_at")
+    .single();
+  if (updateError) throw dbError("scheduled_posts.collaboration update", updateError);
+
+  await writeWorkspaceActivity(workspaceId, user.id, activityAction, "post", postId, {
+    ...patch,
+    title: post.title || "",
+    network: post.network,
+  });
+  await writeWorkspaceNotifications({
+    workspaceId,
+    actorId: user.id,
+    type: notificationType,
+    entityType: "post",
+    entityId: postId,
+    message: notificationMessage,
+    recipientIds: recipients,
+  });
+  sendJson(res, 200, { success: true, post: updated });
+}, { auth: true });
+
+route("POST", "/api/posts/comments", async ({ req, res, user }) => {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const body = await getJsonBody(req);
+  const postId = String(body.post_id || "").trim();
+  const content = String(body.content || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
+    throw new HttpError(400, "A valid post id is required.", "POST_ID_REQUIRED");
+  }
+  if (!content || content.length > 2000) throw new HttpError(400, "Comments must contain between 1 and 2,000 characters.", "COMMENT_INVALID");
+
+  const { data: post, error: postError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .select("id,user_id,created_by,assigned_to")
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (postError) throw dbError("scheduled_posts.comment lookup", postError);
+  if (!post) throw new HttpError(404, "Post not found in this workspace.", "POST_NOT_FOUND");
+
+  const { data: comment, error } = await supabaseAdmin
+    .from("workspace_post_comments")
+    .insert({ workspace_id: workspaceId, post_id: postId, author_id: user.id, content })
+    .select("id,post_id,author_id,content,created_at,updated_at")
+    .single();
+  if (error) throw dbError("workspace_post_comments.create", error);
+
+  await writeWorkspaceActivity(workspaceId, user.id, "post_comment_added", "post", postId, {
+    comment_id: comment.id,
+  });
+  const recipients = [post.created_by || post.user_id, post.assigned_to].filter(Boolean);
+  await writeWorkspaceNotifications({
+    workspaceId,
+    actorId: user.id,
+    type: "post_comment",
+    entityType: "post",
+    entityId: postId,
+    message: "A new comment was added to a post you are involved in.",
+    recipientIds: recipients,
+  });
+  const profiles = await getWorkspaceProfileMap([user.id]);
+  const author = profiles.get(user.id) || { name: "Stone member", avatar_url: null };
+  sendJson(res, 201, {
+    success: true,
+    comment: {
+      ...comment,
+      author_name: author.name,
+      author_avatar_url: author.avatar_url,
+    },
+  });
+}, { auth: true });
 
 route("GET", "/api/posts", async ({ res, url, user }) => {
   let q = supabaseAdmin
@@ -9646,6 +10030,7 @@ async function publishThreadsPost(post) {
 }
 
 async function publishThreadsScheduledPost(post) {
+  if (["pending", "changes_requested"].includes(post.approval_status)) return null;
   return withLock("threads-post:" + post.id, async () => {
     const { data: claimed, error: claimError } = await supabaseAdmin.from("scheduled_posts")
       .update({ status: "publishing", last_error: null })
@@ -10578,6 +10963,7 @@ async function publishSocialPost(post) {
 }
 
 async function publishSocialScheduledPost(post) {
+  if (["pending", "changes_requested"].includes(post.approval_status)) return null;
   return withLock("social-post:" + post.id, async () => {
     const { data: claimed, error: claimError } = await supabaseAdmin.from("scheduled_posts")
       .update({ status: "publishing", last_error: null })
