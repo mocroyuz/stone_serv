@@ -7785,7 +7785,16 @@ async function publishDueScheduledPosts() {
     console.warn("[posts] status refresh failed:", error.message);
   } else {
     for (const post of newlyPublished || []) {
-      await writeWorkspaceActivity(post.workspace_id, post.user_id, "post_published", "post", post.id, {
+      await writeWorkspaceNotifications({
+        workspaceId: post.workspace_id,
+        actorId: null,
+        type: "post_published",
+        entityType: "post",
+        entityId: post.id,
+        message: "Your scheduled post has been published.",
+        recipientIds: [post.user_id, post.created_by, post.assigned_to],
+      });
+      await writeWorkspaceActivity(post.workspace_id, null, "post_published", "post", post.id, {
         network: post.network,
         title: post.title || "",
         published_at: nowIso,
@@ -10338,7 +10347,16 @@ async function publishThreadsScheduledPost(post) {
         status: "published", external_id: externalId, published_at: publishedAt, last_error: null,
       }).eq("id", claimed.id);
       if (error) throw dbError("scheduled_posts mark Threads published", error);
-      await writeWorkspaceActivity(claimed.workspace_id, claimed.user_id, "post_published", "post", claimed.id, {
+      await writeWorkspaceNotifications({
+        workspaceId: claimed.workspace_id,
+        actorId: null,
+        type: "post_published",
+        entityType: "post",
+        entityId: claimed.id,
+        message: "Your scheduled post has been published.",
+        recipientIds: [claimed.user_id, claimed.created_by, claimed.assigned_to],
+      });
+      await writeWorkspaceActivity(claimed.workspace_id, null, "post_published", "post", claimed.id, {
         network: claimed.network,
         title: claimed.title || "",
         published_at: publishedAt,
