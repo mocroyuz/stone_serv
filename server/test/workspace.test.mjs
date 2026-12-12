@@ -1,0 +1,196 @@
+// Droits des collaborateurs : vrai serveur + faux Supabase en mémoire.
+import { test, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const SERVER_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "server.js");
+const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const WS = id(100);
+const USERS = Object.fromEntries(
+  ["Owner", "Admin", "Editor", "Viewer", "Guest"].map((name, i) => [
+    name, { id: id(i + 1), email: `${name.toLowerCase()}@example.com` },
+  ])
+);
+const token = (user) => {
+  const b = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  return `${b({ alg: "none" })}.${b({ sub: user.id, session_id: user.id, aal: "aal1" })}.sig`;
+};
+
+let db, fake, proc, base, logs = "";
+
+function reset() {
+  db = {
+    workspaces: [{ id: WS, name: "Team", kind: "shared", owner_id: USERS.Owner.id, require_post_approval: false }],
+    workspace_members: ["Owner", "Admin", "Editor", "Viewer"].map((role) => ({
+      workspace_id: WS, user_id: USERS[role].id, role,
+    })),
+    workspace_invitations: [],
+  };
+}
+
+const matches = (row, params) => [...params].every(([key, raw]) => {
+  if (["select", "order", "limit", "offset", "on_conflict", "columns"].includes(key)) return true;
+  const [op, ...rest] = raw.split(".");
+  const value = rest.join(".");
+  if (op === "eq") return String(row[key]) === value;
+  if (op === "cs") return value.replace(/[{}"]/g, "").split(",").every((v) => (row[key] || []).includes(v));
+  return true;
+});
+
+before(async () => {
+  reset();
+  fake = createServer((req, res) => {
+    const url = new URL(req.url, "http://x");
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const json = (status, value) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(value === undefined ? "" : JSON.stringify(value));
+      };
+      const asUser = (u) => ({ ...u, aud: "authenticated", app_metadata: {}, user_metadata: {}, factors: [] });
+      if (url.pathname === "/auth/v1/user") {
+        let sub = null;
+        try {
+          sub = JSON.parse(Buffer.from(req.headers.authorization.split(".")[1], "base64url").toString()).sub;
+        } catch { /* jeton invalide */ }
+        const user = Object.values(USERS).find((u) => u.id === sub);
+        return user ? json(200, asUser(user)) : json(401, { msg: "invalid" });
+      }
+      if (url.pathname.startsWith("/auth/v1/admin/users/")) {
+        const user = Object.values(USERS).find((u) => url.pathname.endsWith(u.id));
+        return user ? json(200, asUser(user)) : json(404, { msg: "not found" });
+      }
+      const table = url.pathname.replace("/rest/v1/", "");
+      const rows = db[table] || [];
+      const found = rows.filter((row) => matches(row, url.searchParams));
+      if (req.method === "DELETE") db[table] = rows.filter((row) => !found.includes(row));
+      if (req.method === "PATCH") found.forEach((row) => Object.assign(row, JSON.parse(body)));
+      if (req.method === "POST") return json(201, []);
+      const single = String(req.headers.accept || "").includes("vnd.pgrst.object");
+      if (!single) return json(200, found);
+      return found.length === 1
+        ? json(200, found[0])
+        : json(406, { code: "PGRST116", details: "The result contains 0 rows", message: "no rows" });
+    });
+  });
+  await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+  const port = 39500 + Math.floor(Math.random() * 500);
+  base = `http://127.0.0.1:${port}`;
+  const providers = {};
+  for (const name of ["TIKTOK", "YOUTUBE", "GOOGLE_DRIVE", "DROPBOX"]) {
+    providers[`${name}_CLIENT_ID`] = providers[`${name}_CLIENT_KEY`] = "id";
+    providers[`${name}_CLIENT_SECRET`] = "secret";
+    providers[`${name}_REDIRECT_URI`] = "https://app.example/callback";
+  }
+  proc = spawn(process.execPath, [SERVER_JS], {
+    env: {
+      PATH: process.env.PATH,
+      PORT: String(port),
+      SUPABASE_URL: `http://127.0.0.1:${fake.address().port}`,
+      SUPABASE_ANON_KEY: "anon",
+      SUPABASE_SERVICE_ROLE_KEY: "service-role-key-for-tests-0123456789",
+      DROPBOX_APP_KEY: "id",
+      DROPBOX_APP_SECRET: "secret",
+      ...providers,
+    },
+  });
+  proc.stdout.on("data", (d) => (logs += d));
+  proc.stderr.on("data", (d) => (logs += d));
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) return;
+    } catch { /* pas encore prêt */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("server did not start:\n" + logs);
+});
+
+beforeEach(reset);
+after(() => {
+  if (process.env.DEBUG_LOGS) console.log(logs.slice(-4000));
+  proc?.kill();
+  fake?.close();
+});
+
+async function call(role, method, pathname, body) {
+  const res = await fetch(base + pathname, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token(USERS[role])}`,
+      "X-Stone-Workspace-Id": WS,
+      "Content-Type": "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, code: (await res.json().catch(() => ({}))).code };
+}
+
+test("a Viewer cannot publish, reply or use the team's storage", async () => {
+  for (const pathname of ["/api/tiktok/publish", "/api/youtube/publish", "/api/youtube/comments/reply", "/api/dropbox/upload"]) {
+    const r = await call("Viewer", "POST", pathname, {});
+    assert.deepEqual(r, { status: 403, code: "WORKSPACE_ROLE_FORBIDDEN" }, pathname);
+  }
+});
+
+test("only Owner and Admin can connect or disconnect team channels", async () => {
+  for (const role of ["Viewer", "Editor"]) {
+    for (const [method, pathname] of [
+      ["DELETE", "/api/facebook/disconnect"],
+      ["DELETE", "/api/bluesky/disconnect"],
+      ["POST", "/api/googledrive/auth/url"],
+      ["POST", "/api/dropbox/auth/url"],
+    ]) {
+      const r = await call(role, method, pathname);
+      assert.equal(r.code, "WORKSPACE_ROLE_FORBIDDEN", `${role} ${pathname}`);
+    }
+  }
+  assert.equal((await call("Admin", "DELETE", "/api/facebook/disconnect")).status, 200);
+});
+
+test("approval setting stops an Editor from publishing directly, not an Admin", async () => {
+  db.workspaces[0].require_post_approval = true;
+  for (const pathname of ["/api/tiktok/publish", "/api/youtube/publish"]) {
+    assert.equal((await call("Editor", "POST", pathname, {})).code, "WORKSPACE_APPROVAL_REQUIRED");
+    assert.notEqual((await call("Admin", "POST", pathname, {})).status, 403);
+  }
+});
+
+test("a non-member cannot target the workspace", async () => {
+  assert.equal((await call("Guest", "GET", "/api/tags")).code, "WORKSPACE_FORBIDDEN");
+});
+
+const invite = (allowed, invitees = allowed) => ({
+  id: id(900), workspace_id: WS, email: null, role: "Editor", allowed_emails: allowed,
+  invitee_emails: invitees, expires_at: "2999-01-01T00:00:00Z", accepted_at: null,
+});
+
+test("declining the only private invitation does not open the link to anyone", async () => {
+  db.workspace_invitations = [invite([USERS.Guest.email])];
+  const r = await call("Guest", "POST", "/api/workspaces/invitations/decline", { invitation_id: id(900) });
+  assert.equal(r.status, 200);
+  assert.equal(db.workspace_invitations.length, 0);
+});
+
+test("declining keeps the invitation for the other recipients", async () => {
+  db.workspace_invitations = [invite([USERS.Guest.email, "other@example.com"])];
+  await call("Guest", "POST", "/api/workspaces/invitations/decline", { invitation_id: id(900) });
+  assert.deepEqual(db.workspace_invitations[0].allowed_emails, ["other@example.com"]);
+});
+
+test("a removed member cannot come back through their old invitation", async () => {
+  db.workspace_invitations = [invite([USERS.Editor.email])];
+  const r = await call("Owner", "DELETE", "/api/workspaces/members", { workspace_id: WS, member_id: USERS.Editor.id });
+  assert.equal(r.status, 200);
+  assert.equal(db.workspace_invitations.length, 0);
+});
+
+test("leaving also withdraws the invitation, and keeps open links open", async () => {
+  db.workspace_invitations = [invite([], [USERS.Editor.email])];
+  const r = await call("Editor", "POST", "/api/workspaces/leave", { workspace_id: WS });
+  assert.equal(r.status, 200);
+  assert.deepEqual(db.workspace_invitations[0].invitee_emails, []);
+});
