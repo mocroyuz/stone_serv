@@ -5004,6 +5004,47 @@ route("POST", "/api/workspaces/leave", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace_id: workspaceId });
 }, { auth: true });
 
+route("DELETE", "/api/workspaces/:workspaceId", async ({ req, res, user, params }) => {
+  const workspaceId = String(params?.workspaceId || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+
+  const { data: workspace, error: workspaceError } = await supabaseAdmin
+    .from("workspaces")
+    .select("id,kind,owner_id,avatar_url")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (workspaceError) throw dbError("workspaces.delete lookup", workspaceError);
+  if (!workspace || workspace.kind !== "shared") {
+    throw new HttpError(404, "Shared workspace not found.", "WORKSPACE_NOT_FOUND");
+  }
+  if (workspace.owner_id !== user.id) {
+    throw new HttpError(403, "Only the workspace owner can delete this workspace.", "WORKSPACE_OWNER_REQUIRED");
+  }
+
+  // Remove the workspace row only after verifying its owner and kind. All
+  // workspace-scoped records use ON DELETE CASCADE foreign keys.
+  const { data: deleted, error: deleteError } = await supabaseAdmin
+    .from("workspaces")
+    .delete()
+    .eq("id", workspaceId)
+    .eq("owner_id", user.id)
+    .eq("kind", "shared")
+    .select("id")
+    .maybeSingle();
+  if (deleteError) throw dbError("workspaces.delete", deleteError);
+  if (!deleted) throw new HttpError(409, "Workspace could not be deleted.", "WORKSPACE_DELETE_CONFLICT");
+
+  const avatarPath = workspace.avatar_url
+    ? extractAvatarStoragePath(workspace.avatar_url)
+    : null;
+  if (avatarPath?.startsWith(`workspaces/${workspaceId}/`)) {
+    const { error: storageError } = await supabaseAdmin.storage.from(AVATAR_BUCKET).remove([avatarPath]);
+    if (storageError) console.warn("[workspaces.delete] Could not remove workspace avatar:", storageError.message);
+  }
+
+  sendJson(res, 200, { success: true, workspace_id: workspaceId });
+}, { auth: true });
+
 route("POST", "/api/workspaces/shared", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const requestedName = String(body.name || "").trim();
