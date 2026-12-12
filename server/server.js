@@ -5242,6 +5242,55 @@ route("GET", "/api/workspaces/invitations/incoming", async ({ res, user }) => {
   sendJson(res, 200, { success: true, invitations }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
 
+route("POST", "/api/workspaces/invitations/decline", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const invitationId = String(body.invitation_id || "").trim();
+  if (!invitationId) throw new HttpError(400, "An invitation is required.");
+
+  const { data: invitation, error } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("id,workspace_id,email,allowed_emails,invitee_emails,expires_at,accepted_at")
+    .eq("id", invitationId)
+    .maybeSingle();
+  if (error) throw dbError("workspace_invitations.decline lookup", error);
+  if (!invitation || invitation.accepted_at || new Date(invitation.expires_at).getTime() <= Date.now()) {
+    throw new HttpError(404, "This invitation is no longer available.", "WORKSPACE_INVITATION_NOT_FOUND");
+  }
+
+  const email = normalizeEmail(user.email);
+  const inviteeEmails = Array.isArray(invitation.invitee_emails) ? invitation.invitee_emails : [];
+  const allowedEmails = Array.isArray(invitation.allowed_emails) ? invitation.allowed_emails : [];
+  const legacyEmail = invitation.email ? normalizeEmail(invitation.email) : "";
+  const isRecipient = [...inviteeEmails, ...allowedEmails].some((value) => normalizeEmail(value) === email)
+    || legacyEmail === email;
+  if (!isRecipient) {
+    throw new HttpError(403, "This invitation was not sent to your account.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
+  }
+
+  const membership = await workspaceMembership(invitation.workspace_id, user.id);
+  if (membership) {
+    throw new HttpError(409, "You are already a member of this workspace.", "WORKSPACE_ALREADY_MEMBER");
+  }
+
+  const { data: declined, error: declineError } = await supabaseAdmin
+    .from("workspace_invitations")
+    .update({
+      invitee_emails: inviteeEmails.filter((value) => normalizeEmail(value) !== email),
+      allowed_emails: allowedEmails.filter((value) => normalizeEmail(value) !== email),
+      ...(legacyEmail === email ? { email: null } : {}),
+    })
+    .eq("id", invitationId)
+    .is("accepted_at", null)
+    .select("id")
+    .maybeSingle();
+  if (declineError) throw dbError("workspace_invitations.decline update", declineError);
+  if (!declined) {
+    throw new HttpError(409, "This invitation has already been handled.", "WORKSPACE_INVITATION_ALREADY_HANDLED");
+  }
+
+  sendJson(res, 200, { success: true, invitation_id: invitationId });
+}, { auth: true });
+
 route("POST", "/api/workspaces/invitations/accept-incoming", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
   const invitationId = String(body.invitation_id || "").trim();
@@ -5275,7 +5324,7 @@ route("POST", "/api/workspaces/invitations/accept-incoming", async ({ req, res, 
 
 route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
   const body = await getJsonBody(req);
-  const workspaceId = String(body.workspace_id || "");
+  const workspaceId = String(body.workspace_id || "").trim();
   const emails = Array.isArray(body.emails)
     ? [...new Set(body.emails.map((value) => normalizeEmail(value)).filter((value) => EMAIL_REGEX.test(value)))].slice(0, 20)
     : [];
@@ -5283,17 +5332,79 @@ route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
   const access = body.access === "anyone" ? "anyone" : "invited";
   if (!workspaceId || !emails.length) throw new HttpError(400, "A workspace and at least one valid email address are required.");
   await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
+
   const { data: workspace, error: workspaceError } = await supabaseAdmin
     .from("workspaces").select("id,name").eq("id", workspaceId).single();
   if (workspaceError || !workspace) throw dbError("workspaces.invitation lookup", workspaceError);
+
+  // Compare against real workspace members, including existing Stone accounts.
+  const { data: memberRows, error: membersError } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id")
+    .eq("workspace_id", workspaceId);
+  if (membersError) throw dbError("workspace_members.invitation duplicate lookup", membersError);
+
+  const memberEmails = new Set();
+  await Promise.all((memberRows || []).map(async (member) => {
+    const result = await supabaseAdmin.auth.admin.getUserById(member.user_id);
+    if (result.error) throw dbError("workspace member profile lookup", result.error);
+    const memberEmail = normalizeEmail(result.data?.user?.email);
+    if (memberEmail) memberEmails.add(memberEmail);
+  }));
+
+  // Pending email recipients are checked separately so a second invite does
+  // not create a new token or duplicate activity-log entry.
+  const now = new Date().toISOString();
+  const { data: pendingRows, error: pendingError } = await supabaseAdmin
+    .from("workspace_invitations")
+    .select("email,allowed_emails,invitee_emails")
+    .eq("workspace_id", workspaceId)
+    .is("accepted_at", null)
+    .gt("expires_at", now);
+  if (pendingError) throw dbError("workspace_invitations.duplicate lookup", pendingError);
+
+  const pendingEmails = new Set();
+  (pendingRows || []).forEach((row) => {
+    const addresses = [
+      ...(Array.isArray(row.invitee_emails) ? row.invitee_emails : []),
+      ...(Array.isArray(row.allowed_emails) ? row.allowed_emails : []),
+      ...(row.email ? [row.email] : []),
+    ];
+    addresses.forEach((value) => {
+      const normalized = normalizeEmail(value);
+      if (normalized) pendingEmails.add(normalized);
+    });
+  });
+
+  const results = emails.map((email) => ({
+    email,
+    status: memberEmails.has(email)
+      ? "already_member"
+      : pendingEmails.has(email)
+        ? "already_invited"
+        : "invited",
+  }));
+  const newEmails = results.filter((item) => item.status === "invited").map((item) => item.email);
+
+  if (!newEmails.length) {
+    sendJson(res, 200, {
+      success: true,
+      workspace,
+      invite_url: null,
+      invitations: [],
+      results,
+    }, { "Cache-Control": "no-store, private" });
+    return;
+  }
+
   const token = crypto.randomBytes(32).toString("base64url");
   const { data, error } = await supabaseAdmin
     .from("workspace_invitations")
     .insert({
       workspace_id: workspaceId,
       email: null,
-      allowed_emails: access === "invited" ? emails : [],
-      invitee_emails: emails,
+      allowed_emails: access === "invited" ? newEmails : [],
+      invitee_emails: newEmails,
       role,
       token_hash: sha256(token),
       invited_by: user.id,
@@ -5302,11 +5413,16 @@ route("POST", "/api/workspaces/invitations", async ({ req, res, user }) => {
     .select("id,role,expires_at")
     .single();
   if (error) throw dbError("workspace_invitations.create", error);
-  const invitations = [{
-    ...data,
-    invite_url: APP_URL + "/#/invite?token=" + encodeURIComponent(token),
-  }];
-  sendJson(res, 201, { success: true, workspace, invitations });
+
+  const inviteUrl = APP_URL + "/#/invite?token=" + encodeURIComponent(token);
+  const invitations = [{ ...data, invite_url: inviteUrl }];
+  sendJson(res, 201, {
+    success: true,
+    workspace,
+    invite_url: inviteUrl,
+    invitations,
+    results,
+  });
 }, { auth: true });
 
 route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) => {
