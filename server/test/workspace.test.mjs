@@ -225,6 +225,20 @@ test("an Editor can move a scheduled post, a Viewer cannot", async () => {
   assert.equal((await call("Viewer", "PUT", "/api/posts/schedule", body)).code, "WORKSPACE_ROLE_FORBIDDEN");
   assert.equal((await call("Editor", "PUT", "/api/posts/schedule", body)).status, 200);
   assert.equal(db.scheduled_posts[0].scheduled_at, next);
+
+  const notifications = db.workspace_notifications.filter((item) => item.notification_type === "post_rescheduled");
+  assert.equal(notifications.length, 3);
+  assert.deepEqual(
+    notifications.map((item) => item.recipient_id).sort(),
+    [USERS.Owner.id, USERS.Admin.id, USERS.Viewer.id].sort()
+  );
+  assert.ok(notifications.every((item) => item.actor_id === USERS.Editor.id && item.entity_id === POST));
+  assert.ok(notifications.every((item) => item.message === "t"));
+
+  const inbox = await call("Owner", "GET", `/api/workspaces/notifications?workspace_id=${WS}`);
+  assert.equal(inbox.status, 200);
+  assert.equal(inbox.data.notifications[0].notification_type, "post_rescheduled");
+  assert.equal(inbox.data.notifications[0].actor_name, "editor");
 });
 
 test("sent posts and platform-scheduled posts cannot be moved", async () => {
@@ -262,6 +276,28 @@ test("a link created before a removal no longer works for the removed person", a
   assert.equal((await accept()).code, "WORKSPACE_INVITATION_REVOKED");
   db.workspace_invitations[0].created_at = "2026-03-01T00:00:00Z";
   assert.equal((await accept()).status, 200);
+});
+
+test("new team post notifications are visible in the BottomBar inbox", async () => {
+  db.workspace_notifications = [{
+    id: id(701),
+    workspace_id: WS,
+    recipient_id: USERS.Owner.id,
+    actor_id: USERS.Editor.id,
+    notification_type: "post_created",
+    entity_type: "channel:facebook:main",
+    entity_id: POST,
+    message: "Campaign launch",
+    read_at: null,
+    created_at: new Date().toISOString(),
+  }];
+
+  const inbox = await call("Owner", "GET", `/api/workspaces/notifications?workspace_id=${WS}`);
+  assert.equal(inbox.status, 200);
+  assert.equal(inbox.data.notifications.length, 1);
+  assert.equal(inbox.data.notifications[0].notification_type, "post_created");
+  assert.equal(inbox.data.notifications[0].message, "Campaign launch");
+  assert.equal(inbox.data.notifications[0].actor_name, "editor");
 });
 
 const badges = async (role) =>
