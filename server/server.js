@@ -5325,6 +5325,73 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace: data });
 }, { auth: true });
 
+route("GET", "/api/workspaces/channels", async ({ res, user }) => {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+
+  // Only public account metadata leaves the backend. OAuth credentials remain
+  // encrypted and are read exclusively by server-side publishing handlers.
+  const [tiktokResult, pinterestResult, youtubeResult, instagramResult, threadsResult, socialResult] = await Promise.all([
+    supabaseAdmin.from("tiktok_accounts")
+      .select("display_name,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .maybeSingle(),
+    supabaseAdmin.from("pinterest_accounts")
+      .select("username,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .maybeSingle(),
+    supabaseAdmin.from("youtube_accounts")
+      .select("channel_title,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .maybeSingle(),
+    supabaseAdmin.from("instagram_accounts")
+      .select("display_name,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .maybeSingle(),
+    supabaseAdmin.from("threads_accounts")
+      .select("display_name,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .maybeSingle(),
+    supabaseAdmin.from("social_accounts")
+      .select("provider,display_name,avatar_url")
+      .eq("workspace_id", workspaceId)
+      .in("provider", ["facebook", "linkedin", "x", "bluesky", "mastodon"]),
+  ]);
+
+  const results = [
+    ["tiktok_accounts", tiktokResult],
+    ["pinterest_accounts", pinterestResult],
+    ["youtube_accounts", youtubeResult],
+    ["instagram_accounts", instagramResult],
+    ["threads_accounts", threadsResult],
+    ["social_accounts", socialResult],
+  ];
+  for (const [table, result] of results) {
+    if (result.error) throw dbError(table + ".workspace channels", result.error);
+  }
+
+  const channels = [];
+  const addChannel = (key, row, handle) => {
+    if (!row) return;
+    channels.push({
+      key,
+      handle: typeof handle === "string" && handle.trim() ? handle.trim() : null,
+      avatarUrl: typeof row.avatar_url === "string" && row.avatar_url.trim() ? row.avatar_url.trim() : null,
+    });
+  };
+
+  addChannel("tiktok", tiktokResult.data, tiktokResult.data?.display_name);
+  addChannel("pinterest", pinterestResult.data, pinterestResult.data?.username);
+  addChannel("youtube", youtubeResult.data, youtubeResult.data?.channel_title);
+  addChannel("instagram", instagramResult.data, instagramResult.data?.display_name);
+  addChannel("threads", threadsResult.data, threadsResult.data?.display_name);
+  for (const row of socialResult.data || []) {
+    addChannel(row.provider, row, row.display_name);
+  }
+
+  sendJson(res, 200, { success: true, channels }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
 route("GET", "/api/workspaces/activity", async ({ res, url, user }) => {
   const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
   if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
