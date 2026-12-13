@@ -7647,13 +7647,17 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
 
   const memberIds = new Set((membersResult.data || []).map((member) => member.user_id).filter(Boolean));
   const requestAt = post.approval_requested_at || null;
+  const requestAtMs = requestAt ? new Date(requestAt).getTime() : Number.NaN;
   const voteByMember = new Map();
   for (const vote of votesResult.data || []) {
+    const voteRequestAtMs = vote.metadata?.approval_requested_at
+      ? new Date(String(vote.metadata.approval_requested_at)).getTime()
+      : Number.NaN;
     if (
       vote.actor_id
       && memberIds.has(vote.actor_id)
-      && requestAt
-      && vote.metadata?.approval_requested_at === requestAt
+      && Number.isFinite(requestAtMs)
+      && voteRequestAtMs === requestAtMs
       && !voteByMember.has(vote.actor_id)
     ) {
       voteByMember.set(vote.actor_id, vote);
@@ -7741,11 +7745,18 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
     }
 
     const votes = new Map();
+    const requestAtMs = post.approval_requested_at
+      ? new Date(post.approval_requested_at).getTime()
+      : Number.NaN;
     for (const vote of votesResult.data || []) {
+      const voteRequestAtMs = vote.metadata?.approval_requested_at
+        ? new Date(String(vote.metadata.approval_requested_at)).getTime()
+        : Number.NaN;
       if (
         vote.actor_id
         && memberIds.includes(vote.actor_id)
-        && vote.metadata?.approval_requested_at === post.approval_requested_at
+        && Number.isFinite(requestAtMs)
+        && voteRequestAtMs === requestAtMs
         && !votes.has(vote.actor_id)
       ) {
         votes.set(vote.actor_id, vote);
