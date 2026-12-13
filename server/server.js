@@ -697,6 +697,10 @@ const MASTODON_REDIRECT_URI = env("MASTODON_REDIRECT_URI") || `${APP_URL}/auth/m
 const MASTODON_ENABLED = Boolean(MASTODON_REDIRECT_URI);
 const BLUESKY_PDS_URL = String(env("BLUESKY_PDS_URL") || "https://bsky.social").replace(/\/+$/, "");
 const SOCIAL_MANAGED_PROVIDERS = ["facebook", "linkedin", "x", "bluesky", "mastodon"];
+// Réseaux que le serveur sait publier lui-même.
+const SERVER_PUBLISHED_NETWORKS = ["threads", ...SOCIAL_MANAGED_PROVIDERS];
+// Réseaux que le navigateur envoie directement à la plateforme.
+const PLATFORM_PUBLISHED_NETWORKS = ["youtube", "tiktok"];
 
 
 // Erreur la plus fréquente avec Threads : utiliser l'App ID « principal » de
@@ -4819,13 +4823,16 @@ async function assertWorkspacePermission(workspaceId, userId, permission) {
 // Retire une adresse des invitations d'un espace (refus, départ, exclusion).
 // Une liste d'autorisation vide signifie « toute personne ayant le lien » :
 // une invitation privée qui perd son dernier destinataire doit donc être supprimée.
-async function withdrawInvitationEmail(workspaceId, rawEmail) {
+async function withdrawInvitationEmail(workspaceId, rawEmail, invitationId = null) {
   const email = normalizeEmail(rawEmail);
-  if (!email) return;
-  const { data, error } = await supabaseAdmin
+  if (!email) return 0;
+  let query = supabaseAdmin
     .from("workspace_invitations")
     .select("id,email,allowed_emails,invitee_emails")
     .eq("workspace_id", workspaceId);
+  if (invitationId) query = query.eq("id", invitationId);
+  const { data, error } = await query;
+  let withdrawn = 0;
   if (error) throw dbError("workspace_invitations.withdraw lookup", error);
 
   for (const invitation of data || []) {
@@ -4848,6 +4855,29 @@ async function withdrawInvitationEmail(workspaceId, rawEmail) {
           ...(legacy === email ? { email: null } : {}),
         }).eq("id", invitation.id);
     if (writeError) throw dbError("workspace_invitations.withdraw", writeError);
+    withdrawn += 1;
+  }
+  return withdrawn;
+}
+
+// Un membre exclu ne revient pas avec un lien créé avant son exclusion.
+async function assertNotRemovedSince(workspaceId, userId, since) {
+  if (!since) return;
+  const { data, error } = await supabaseAdmin
+    .from("workspace_activity")
+    .select("id")
+    .eq("workspace_id", workspaceId)
+    .eq("action", "workspace_member_removed")
+    .eq("entity_id", userId)
+    .gt("created_at", since)
+    .limit(1);
+  if (error) throw dbError("workspace_activity.removal lookup", error);
+  if (data?.length) {
+    throw new HttpError(
+      403,
+      "You were removed from this workspace. Ask for a new invitation.",
+      "WORKSPACE_INVITATION_REVOKED"
+    );
   }
 }
 
@@ -5478,7 +5508,7 @@ route("DELETE", "/api/workspaces/invitations", async ({ req, res, user }) => {
   const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
   const { data: invitation, error: lookupError } = await supabaseAdmin
     .from("workspace_invitations")
-    .select("id,role")
+    .select("id,role,email,allowed_emails")
     .eq("id", invitationId)
     .eq("workspace_id", workspaceId)
     .is("accepted_at", null)
@@ -5488,20 +5518,30 @@ route("DELETE", "/api/workspaces/invitations", async ({ req, res, user }) => {
   if (actor.role === "Admin" && invitation.role === "Admin") {
     throw new HttpError(403, "Admins cannot revoke Admin invitations.", "WORKSPACE_ROLE_FORBIDDEN");
   }
-  const { data, error } = await supabaseAdmin
-    .from("workspace_invitations")
-    .delete()
-    .eq("id", invitationId)
-    .eq("workspace_id", workspaceId)
-    .is("accepted_at", null)
-    .select("id,role")
-    .maybeSingle();
-  if (error) throw dbError("workspace_invitations.revoke", error);
-  if (!data) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
-  await writeWorkspaceActivity(workspaceId, user.id, "workspace_invitation_revoked", "invitation", data.id, {
-    role: data.role,
+  // Une invitation groupée privée : n'annuler que la personne visée. Un lien
+  // ouvert à tous est supprimé en entier, sinon elle pourrait encore l'utiliser.
+  const email = normalizeEmail(body.email);
+  const isPrivate = (invitation.allowed_emails || []).length > 0 || Boolean(invitation.email);
+  if (email && isPrivate) {
+    if (!await withdrawInvitationEmail(workspaceId, email, invitationId)) {
+      throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+    }
+  } else {
+    const { data, error } = await supabaseAdmin
+      .from("workspace_invitations")
+      .delete()
+      .eq("id", invitationId)
+      .eq("workspace_id", workspaceId)
+      .is("accepted_at", null)
+      .select("id")
+      .maybeSingle();
+    if (error) throw dbError("workspace_invitations.revoke", error);
+    if (!data) throw new HttpError(404, "Pending invitation not found.", "WORKSPACE_INVITATION_NOT_FOUND");
+  }
+  await writeWorkspaceActivity(workspaceId, user.id, "workspace_invitation_revoked", "invitation", invitation.id, {
+    role: invitation.role,
   });
-  sendJson(res, 200, { success: true, invitation_id: data.id });
+  sendJson(res, 200, { success: true, invitation_id: invitation.id });
 }, { auth: true });
 
 route("POST", "/api/workspaces/transfer-ownership", async ({ req, res, user }) => {
@@ -5882,7 +5922,7 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
   if (!token || token.length > 256) throw new HttpError(400, "A valid invitation token is required.");
   const { data: invitation, error } = await supabaseAdmin
     .from("workspace_invitations")
-    .select("id,workspace_id,email,allowed_emails,role,expires_at,accepted_at,invited_by")
+    .select("id,workspace_id,email,allowed_emails,role,expires_at,accepted_at,invited_by,created_at")
     .eq("token_hash", sha256(token))
     .maybeSingle();
   if (error) throw dbError("workspace_invitations.lookup", error);
@@ -5897,6 +5937,7 @@ route("POST", "/api/workspaces/invitations/accept", async ({ req, res, user }) =
   if (allowedEmails.length && !allowedEmails.includes(normalizeEmail(user.email))) {
     throw new HttpError(403, "This invitation was sent to a different email address.", "WORKSPACE_INVITATION_EMAIL_MISMATCH");
   }
+  await assertNotRemovedSince(invitation.workspace_id, user.id, invitation.created_at);
   const { error: memberError } = await supabaseAdmin
     .from("workspace_members")
     .insert({
@@ -7484,7 +7525,7 @@ async function createPost({ req, res, user }) {
       status:
         data.scheduleMode === "save_in_folder"
           ? "draft"
-          : external.includes(network)
+          : external.includes(network) || SERVER_PUBLISHED_NETWORKS.includes(network)
           ? "external"
           : "scheduled",
       media,
@@ -7812,6 +7853,60 @@ route("GET", "/api/posts", async ({ res, url, user }) => {
   sendJson(res, 200, { success: true, posts: data });
 }, { auth: true });
 
+route("PUT", "/api/posts/schedule", async ({ req, res, user }) => {
+  enforce(limiterPosts, `posts:${user.id}`);
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const body = await getJsonBody(req);
+  const postId = String(body.id || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
+    throw new HttpError(400, "A valid post id is required.", "POST_ID_REQUIRED");
+  }
+  const date = new Date(body.scheduledAt);
+  if (Number.isNaN(date.getTime()) || date.getTime() <= Date.now()) {
+    throw new HttpError(400, "Choose a date in the future.", "INVALID_SCHEDULED_AT");
+  }
+  const { data: post, error: postError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .select("id,status,network,title")
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (postError) throw dbError("scheduled_posts.reschedule lookup", postError);
+  if (!post) throw new HttpError(404, "Post not found in this workspace.", "POST_NOT_FOUND");
+  if (["published", "publishing"].includes(post.status)) {
+    throw new HttpError(409, "This post has already been sent.", "POST_ALREADY_SENT");
+  }
+  if (post.status === "external" && PLATFORM_PUBLISHED_NETWORKS.includes(post.network)) {
+    throw new HttpError(409, "This post is scheduled on the platform itself. Change its date there.", "POST_SCHEDULED_EXTERNALLY");
+  }
+  const patch = { scheduled_at: date.toISOString() };
+  if (post.status === "failed") {
+    if (!SERVER_PUBLISHED_NETWORKS.includes(post.network)) {
+      throw new HttpError(409, "Stone cannot publish to this network yet.", "POST_NETWORK_UNSUPPORTED");
+    }
+    patch.status = "external";
+    patch.last_error = null;
+  }
+  // La condition sur le statut évite de déplacer un post en cours d'envoi.
+  const { data: updated, error: updateError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .update(patch)
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .eq("status", post.status)
+    .select("id,status,scheduled_at")
+    .maybeSingle();
+  if (updateError) throw dbError("scheduled_posts.reschedule", updateError);
+  if (!updated) throw new HttpError(409, "This post changed in the meantime. Refresh and try again.", "POST_CHANGED");
+  await writeWorkspaceActivity(workspaceId, user.id, "post_rescheduled", "post", postId, {
+    network: post.network,
+    title: post.title || "",
+    scheduled_at: patch.scheduled_at,
+  });
+  sendJson(res, 200, { success: true, post: updated });
+}, { auth: true });
+
 route("DELETE", "/api/posts", async ({ res, url, user }) => {
   const id = url.searchParams.get("id");
   if (!id) throw new HttpError(400, "Missing post id", "POST_ID_REQUIRED");
@@ -7836,6 +7931,13 @@ async function publishDueScheduledPosts() {
     try { await workspaceRequestContext.run({ userId: row.user_id, workspaceId: row.workspace_id }, () => getThreadsAccount(row.user_id)); }
     catch (error) { console.warn("[threads] background token refresh failed:", row.user_id, error?.message || error); }
   }
+  // Posts programmés restés en "scheduled" alors que le serveur sait les envoyer.
+  const { error: promoteError } = await supabaseAdmin.from("scheduled_posts")
+    .update({ status: "external" })
+    .eq("status", "scheduled").in("network", SERVER_PUBLISHED_NETWORKS)
+    .not("approval_status", "in", '("pending","changes_requested")')
+    .lte("scheduled_at", nowIso);
+  if (promoteError) console.warn("[posts] queue refresh failed:", promoteError.message);
   const { data: dueThreads, error: threadsError } = await supabaseAdmin
     .from("scheduled_posts").select("*").eq("network", "threads")
     .eq("status", "external").lte("scheduled_at", nowIso).order("scheduled_at").limit(20);
@@ -7854,7 +7956,7 @@ async function publishDueScheduledPosts() {
   }
   const { data: newlyPublished, error } = await supabaseAdmin.from("scheduled_posts")
     .update({ status: "published", published_at: nowIso })
-    .in("status", ["scheduled", "external"])
+    .eq("status", "external").in("network", PLATFORM_PUBLISHED_NETWORKS)
     .not("approval_status", "in", '("pending","changes_requested")')
     .lte("scheduled_at", nowIso)
     .select("id,user_id,created_by,assigned_to,workspace_id,network,title");
@@ -7877,6 +7979,33 @@ async function publishDueScheduledPosts() {
         published_at: nowIso,
       });
     }
+  }
+  await failUnsendablePosts(nowIso);
+}
+
+// Personne n'envoie ces posts : le dire, au lieu de les afficher comme publiés.
+async function failUnsendablePosts(nowIso) {
+  const { data: unsent, error } = await supabaseAdmin.from("scheduled_posts")
+    .update({ status: "failed", last_error: "Stone cannot publish scheduled posts to this network yet." })
+    .eq("status", "scheduled")
+    .not("network", "in", `(${SERVER_PUBLISHED_NETWORKS.join(",")})`)
+    .not("approval_status", "in", '("pending","changes_requested")')
+    .lte("scheduled_at", nowIso)
+    .select("id,user_id,created_by,assigned_to,workspace_id,network,title");
+  if (error) {
+    console.warn("[posts] unsent post refresh failed:", error.message);
+    return;
+  }
+  for (const post of unsent || []) {
+    await writeWorkspaceNotifications({
+      workspaceId: post.workspace_id,
+      actorId: null,
+      type: "post_failed",
+      entityType: "post",
+      entityId: post.id,
+      message: "Your scheduled post was not sent: Stone cannot publish to this network yet.",
+      recipientIds: [post.user_id, post.created_by, post.assigned_to],
+    });
   }
 }
 

@@ -28,14 +28,21 @@ function reset() {
       workspace_id: WS, user_id: USERS[role].id, role,
     })),
     workspace_invitations: [],
+    workspace_activity: [],
+    scheduled_posts: [],
   };
 }
 
 const matches = (row, params) => [...params].every(([key, raw]) => {
-  if (["select", "order", "limit", "offset", "on_conflict", "columns"].includes(key)) return true;
+  if (["select", "order", "limit", "offset", "on_conflict", "columns", "token_hash"].includes(key)) return true;
   const [op, ...rest] = raw.split(".");
   const value = rest.join(".");
   if (op === "eq") return String(row[key]) === value;
+  if (op === "gt") return String(row[key]) > value;
+  if (op === "lte") return row[key] != null && String(row[key]) <= value;
+  if (op === "in") return value.slice(1, -1).replace(/"/g, "").split(",").includes(String(row[key]));
+  if (op === "not") return !value.slice(4, -1).replace(/"/g, "").split(",").includes(String(row[key]));
+  if (op === "is") return row[key] == null;
   if (op === "cs") return value.replace(/[{}"]/g, "").split(",").every((v) => (row[key] || []).includes(v));
   return true;
 });
@@ -193,4 +200,57 @@ test("leaving also withdraws the invitation, and keeps open links open", async (
   const r = await call("Editor", "POST", "/api/workspaces/leave", { workspace_id: WS });
   assert.equal(r.status, 200);
   assert.deepEqual(db.workspace_invitations[0].invitee_emails, []);
+});
+
+const POST = id(700);
+const later = () => new Date(Date.now() + 86400000).toISOString();
+const post = (patch) => ({
+  id: POST, workspace_id: WS, network: "facebook", status: "external",
+  scheduled_at: later(), title: "t", ...patch,
+});
+
+test("an Editor can move a scheduled post, a Viewer cannot", async () => {
+  db.scheduled_posts = [post()];
+  const next = new Date(Date.now() + 2 * 86400000).toISOString();
+  const body = { id: POST, scheduledAt: next };
+  assert.equal((await call("Viewer", "PUT", "/api/posts/schedule", body)).code, "WORKSPACE_ROLE_FORBIDDEN");
+  assert.equal((await call("Editor", "PUT", "/api/posts/schedule", body)).status, 200);
+  assert.equal(db.scheduled_posts[0].scheduled_at, next);
+});
+
+test("sent posts and platform-scheduled posts cannot be moved", async () => {
+  const body = { id: POST, scheduledAt: later() };
+  db.scheduled_posts = [post({ status: "published" })];
+  assert.equal((await call("Owner", "PUT", "/api/posts/schedule", body)).code, "POST_ALREADY_SENT");
+  db.scheduled_posts = [post({ network: "youtube" })];
+  assert.equal((await call("Owner", "PUT", "/api/posts/schedule", body)).code, "POST_SCHEDULED_EXTERNALLY");
+});
+
+const groupInvite = () => invite([USERS.Guest.email, "other@example.com"]);
+const revoke = (email) => call("Owner", "DELETE", "/api/workspaces/invitations", {
+  workspace_id: WS, invitation_id: id(900), email,
+});
+
+test("revoking one person keeps the others invited", async () => {
+  db.workspace_invitations = [groupInvite()];
+  assert.equal((await revoke(USERS.Guest.email)).status, 200);
+  assert.deepEqual(db.workspace_invitations[0].allowed_emails, ["other@example.com"]);
+});
+
+test("revoking from an open link removes the link", async () => {
+  db.workspace_invitations = [invite([], [USERS.Guest.email, "other@example.com"])];
+  assert.equal((await revoke(USERS.Guest.email)).status, 200);
+  assert.equal(db.workspace_invitations.length, 0);
+});
+
+test("a link created before a removal no longer works for the removed person", async () => {
+  db.workspace_invitations = [{ ...invite([], []), created_at: "2026-01-01T00:00:00Z" }];
+  db.workspace_activity = [{
+    id: id(800), workspace_id: WS, action: "workspace_member_removed",
+    entity_id: USERS.Guest.id, created_at: "2026-02-01T00:00:00Z",
+  }];
+  const accept = () => call("Guest", "POST", "/api/workspaces/invitations/accept", { token: "open-link" });
+  assert.equal((await accept()).code, "WORKSPACE_INVITATION_REVOKED");
+  db.workspace_invitations[0].created_at = "2026-03-01T00:00:00Z";
+  assert.equal((await accept()).status, 200);
 });
