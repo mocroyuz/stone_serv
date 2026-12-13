@@ -4925,6 +4925,37 @@ async function writeWorkspaceNotifications({
   }
 }
 
+// Pastilles « nouvelles publications » : une notification par membre et par
+// post. Le réseau et le canal sont gardés dans entity_type
+// (« channel:<réseau>:<clé du canal> »), même pour un post publié sans ligne
+// dans scheduled_posts (TikTok, YouTube).
+const POST_BADGE_TYPE = "post_created";
+
+async function notifyWorkspaceOfPosts(workspaceId, actorId, posts) {
+  if (!posts.length) return;
+  const { data: members, error } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id")
+    .eq("workspace_id", workspaceId);
+  if (error) {
+    // Le post est déjà enregistré : une pastille manquante ne doit pas le faire échouer.
+    console.warn("[workspace.notifications] Could not list members:", error.message);
+    return;
+  }
+  const recipientIds = (members || []).map((member) => member.user_id);
+  for (const post of posts) {
+    await writeWorkspaceNotifications({
+      workspaceId,
+      actorId,
+      type: POST_BADGE_TYPE,
+      entityType: `channel:${post.network}:${post.channel_key || ""}`,
+      entityId: post.id || null,
+      message: "A new post was added.",
+      recipientIds,
+    });
+  }
+}
+
 async function getWorkspaceProfileMap(userIds) {
   const ids = [...new Set((userIds || []).filter(Boolean))];
   const entries = await Promise.all(ids.map(async (id) => {
@@ -5327,6 +5358,7 @@ route("GET", "/api/workspaces/notifications", async ({ res, url, user }) => {
     .select("id,actor_id,notification_type,entity_type,entity_id,message,read_at,created_at")
     .eq("workspace_id", workspaceId)
     .eq("recipient_id", user.id)
+    .not("notification_type", "eq", POST_BADGE_TYPE)
     .order("created_at", { ascending: false })
     .limit(50);
   if (error) throw dbError("workspace_notifications.list", error);
@@ -5352,9 +5384,78 @@ route("PATCH", "/api/workspaces/notifications/read", async ({ req, res, user }) 
     .eq("workspace_id", workspaceId)
     .eq("recipient_id", user.id)
     .is("read_at", null);
-  if (notificationId) query = query.eq("id", notificationId);
+  query = notificationId
+    ? query.eq("id", notificationId)
+    : query.not("notification_type", "eq", POST_BADGE_TYPE);
   const { error } = await query;
   if (error) throw dbError("workspace_notifications.read", error);
+  sendJson(res, 200, { success: true });
+}, { auth: true });
+
+async function unreadPostBadges(workspaceId, userId) {
+  const { data, error } = await supabaseAdmin
+    .from("workspace_notifications")
+    .select("id,entity_type")
+    .eq("workspace_id", workspaceId)
+    .eq("recipient_id", userId)
+    .eq("notification_type", POST_BADGE_TYPE)
+    .is("read_at", null)
+    .order("created_at", { ascending: false })
+    .limit(500);
+  if (error) throw dbError("workspace_notifications.post_badges", error);
+  return (data || []).map((item) => {
+    const [, network = "", ...key] = String(item.entity_type).split(":");
+    return { id: item.id, network, channel_key: key.join(":") || null };
+  });
+}
+
+route("GET", "/api/workspaces/post-badges", async ({ res, url, user }) => {
+  const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const unread = await unreadPostBadges(workspaceId, user.id);
+  sendJson(res, 200, {
+    success: true,
+    badges: unread.map(({ network, channel_key }) => ({ network, channel_key })),
+  }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
+// Sans « channels », tout est marqué comme vu ; sinon seulement ces canaux.
+route("PATCH", "/api/workspaces/post-badges/read", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+  const channels = Array.isArray(body.channels) ? body.channels : null;
+  const seen = (await unreadPostBadges(workspaceId, user.id)).filter((item) =>
+    !channels || channels.some((channel) =>
+      channel?.network === item.network && (channel?.channel_key || null) === item.channel_key));
+  if (seen.length) {
+    const { error } = await supabaseAdmin.from("workspace_notifications")
+      .update({ read_at: new Date().toISOString() })
+      .eq("recipient_id", user.id)
+      .in("id", seen.map((item) => item.id));
+    if (error) throw dbError("workspace_notifications.post_badges.read", error);
+  }
+  sendJson(res, 200, { success: true });
+}, { auth: true });
+
+// « Publier maintenant » sur TikTok / YouTube passe par leurs propres routes,
+// sans créer de post : le client l'annonce ici. Rien n'est publié par cette route.
+route("POST", "/api/workspaces/post-badges/announce", async ({ req, res, user }) => {
+  enforce(limiterPosts, `post-announce:${user.id}`);
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const posts = (Array.isArray(body.channels) ? body.channels : [])
+    .filter((channel) => PLATFORM_PUBLISHED_NETWORKS.includes(channel?.network))
+    .slice(0, PLATFORM_PUBLISHED_NETWORKS.length)
+    .map((channel) => ({
+      network: channel.network,
+      channel_key: String(channel.channel_key || "").slice(0, 120) || null,
+    }));
+  await notifyWorkspaceOfPosts(workspaceId, user.id, posts);
   sendJson(res, 200, { success: true });
 }, { auth: true });
 
@@ -7545,6 +7646,7 @@ async function createPost({ req, res, user }) {
       approval_status: post.approval_status || "not_required",
     });
   }
+  await notifyWorkspaceOfPosts(workspaceId, userId, (inserted || []).filter((post) => post.status !== "draft"));
   if (approvalStatus === "pending") {
     const { data: teamMembers, error: memberError } = await supabaseAdmin
       .from("workspace_members")

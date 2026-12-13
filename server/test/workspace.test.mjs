@@ -30,6 +30,7 @@ function reset() {
     workspace_invitations: [],
     workspace_activity: [],
     scheduled_posts: [],
+    workspace_notifications: [],
   };
 }
 
@@ -41,6 +42,7 @@ const matches = (row, params) => [...params].every(([key, raw]) => {
   if (op === "gt") return String(row[key]) > value;
   if (op === "lte") return row[key] != null && String(row[key]) <= value;
   if (op === "in") return value.slice(1, -1).replace(/"/g, "").split(",").includes(String(row[key]));
+  if (op === "not" && value.startsWith("eq.")) return String(row[key]) !== value.slice(3);
   if (op === "not") return !value.slice(4, -1).replace(/"/g, "").split(",").includes(String(row[key]));
   if (op === "is") return row[key] == null;
   if (op === "cs") return value.replace(/[{}"]/g, "").split(",").every((v) => (row[key] || []).includes(v));
@@ -76,7 +78,13 @@ before(async () => {
       const found = rows.filter((row) => matches(row, url.searchParams));
       if (req.method === "DELETE") db[table] = rows.filter((row) => !found.includes(row));
       if (req.method === "PATCH") found.forEach((row) => Object.assign(row, JSON.parse(body)));
-      if (req.method === "POST") return json(201, []);
+      if (req.method === "POST") {
+        const added = [JSON.parse(body || "[]")].flat().map((row) => ({
+          id: id(5000 + rows.length + Math.floor(Math.random() * 1e6)), read_at: null, ...row,
+        }));
+        db[table] = [...rows, ...added];
+        return json(201, []);
+      }
       const single = String(req.headers.accept || "").includes("vnd.pgrst.object");
       if (!single) return json(200, found);
       return found.length === 1
@@ -133,13 +141,14 @@ async function call(role, method, pathname, body) {
     },
     body: body ? JSON.stringify(body) : undefined,
   });
-  return { status: res.status, code: (await res.json().catch(() => ({}))).code };
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, code: data.code, data };
 }
 
 test("a Viewer cannot publish, reply or use the team's storage", async () => {
   for (const pathname of ["/api/tiktok/publish", "/api/youtube/publish", "/api/youtube/comments/reply", "/api/dropbox/upload"]) {
     const r = await call("Viewer", "POST", pathname, {});
-    assert.deepEqual(r, { status: 403, code: "WORKSPACE_ROLE_FORBIDDEN" }, pathname);
+    assert.deepEqual([r.status, r.code], [403, "WORKSPACE_ROLE_FORBIDDEN"], pathname);
   }
 });
 
@@ -253,4 +262,31 @@ test("a link created before a removal no longer works for the removed person", a
   assert.equal((await accept()).code, "WORKSPACE_INVITATION_REVOKED");
   db.workspace_invitations[0].created_at = "2026-03-01T00:00:00Z";
   assert.equal((await accept()).status, 200);
+});
+
+const badges = async (role) =>
+  (await call(role, "GET", `/api/workspaces/post-badges?workspace_id=${WS}`)).data.badges;
+const announce = (role, channels) =>
+  call(role, "POST", "/api/workspaces/post-badges/announce", { workspace_id: WS, channels });
+
+test("a new post badges the channel for teammates, not for its author", async () => {
+  const channel = { network: "youtube", channel_key: "youtube:main" };
+  assert.equal((await announce("Editor", [channel])).status, 200);
+  assert.deepEqual(await badges("Owner"), [channel]);
+  assert.deepEqual(await badges("Viewer"), [channel]);
+  assert.deepEqual(await badges("Editor"), []);
+});
+
+test("opening one channel only clears that channel, for that member", async () => {
+  const youtube = { network: "youtube", channel_key: "youtube:main" };
+  const tiktok = { network: "tiktok", channel_key: "tiktok" };
+  await announce("Editor", [youtube, tiktok]);
+  await call("Owner", "PATCH", "/api/workspaces/post-badges/read", { workspace_id: WS, channels: [youtube] });
+  assert.deepEqual(await badges("Owner"), [tiktok]);
+  assert.equal((await badges("Admin")).length, 2);
+});
+
+test("a Viewer cannot announce posts, and outsiders see no badge", async () => {
+  assert.equal((await announce("Viewer", [{ network: "tiktok" }])).status, 403);
+  assert.equal((await call("Guest", "GET", `/api/workspaces/post-badges?workspace_id=${WS}`)).status, 403);
 });
