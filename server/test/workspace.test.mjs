@@ -31,6 +31,7 @@ function reset() {
     workspace_activity: [],
     scheduled_posts: [],
     workspace_notifications: [],
+    workspace_team_seen: [],
   };
 }
 
@@ -78,6 +79,15 @@ before(async () => {
       const found = rows.filter((row) => matches(row, url.searchParams));
       if (req.method === "DELETE") db[table] = rows.filter((row) => !found.includes(row));
       if (req.method === "PATCH") found.forEach((row) => Object.assign(row, JSON.parse(body)));
+      const conflict = url.searchParams.get("on_conflict")?.split(",");
+      if (req.method === "POST" && conflict) {
+        for (const row of [JSON.parse(body)].flat()) {
+          const current = (db[table] ||= []).find((item) => conflict.every((key) => item[key] === row[key]));
+          if (current) Object.assign(current, row);
+          else db[table].push({ ...row });
+        }
+        return json(201, []);
+      }
       if (req.method === "POST") {
         const added = [JSON.parse(body || "[]")].flat().map((row) => ({
           id: id(5000 + rows.length + Math.floor(Math.random() * 1e6)), read_at: null, ...row,
@@ -325,4 +335,22 @@ test("opening one channel only clears that channel, for that member", async () =
 test("a Viewer cannot announce posts, and outsiders see no badge", async () => {
   assert.equal((await announce("Viewer", [{ network: "tiktok" }])).status, 403);
   assert.equal((await call("Guest", "GET", `/api/workspaces/post-badges?workspace_id=${WS}`)).status, 403);
+});
+
+test("the team 'seen' state follows a member across devices and never goes back", async () => {
+  const put = async (role, body) =>
+    (await call(role, "PUT", "/api/workspaces/team-seen", { workspace_id: WS, ...body })).data.state;
+
+  // Premier appareil, puis une publication ouverte.
+  assert.deepEqual(await put("Editor", { since: 1000, ids: [], first_visit: true }), { since: 1000, ids: [] });
+  await put("Editor", { since: 1000, ids: ["a"] });
+  // Un nouvel appareil récupère ce « vu » au lieu d'imposer sa valeur par défaut.
+  assert.deepEqual(await put("Editor", { since: 9000, ids: [], first_visit: true }), { since: 1000, ids: ["a"] });
+  // « Tout marquer comme vu » avance la date ; un appareil en retard ne la recule pas.
+  assert.deepEqual(await put("Editor", { since: 5000, ids: [] }), { since: 5000, ids: [] });
+  assert.deepEqual(await put("Editor", { since: 1000, ids: ["b"] }), { since: 5000, ids: ["b"] });
+  // Chacun a le sien.
+  assert.deepEqual(await put("Viewer", { since: 2000, ids: [] }), { since: 2000, ids: [] });
+  assert.equal(db.workspace_team_seen.length, 2);
+  assert.equal((await call("Guest", "PUT", "/api/workspaces/team-seen", { workspace_id: WS, since: 1, ids: [] })).status, 403);
 });

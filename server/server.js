@@ -5609,6 +5609,53 @@ route("PATCH", "/api/workspaces/post-badges/read", async ({ req, res, user }) =>
   sendJson(res, 200, { success: true });
 }, { auth: true });
 
+// « Vu » des nouveautés d'équipe, partagé entre les appareils d'un membre.
+// Il ne fait qu'avancer : la date la plus récente et l'union des changements
+// ouverts. `first_visit` : la date envoyée n'est que la valeur par défaut d'un
+// nouvel appareil, celle déjà enregistrée l'emporte.
+const TEAM_SEEN_MAX_IDS = 200;
+
+route("PUT", "/api/workspaces/team-seen", async ({ req, res, user }) => {
+  const body = await getJsonBody(req);
+  const workspaceId = String(body.workspace_id || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  const since = Number(body.since);
+  if (!Number.isFinite(since) || since < 0 || !Array.isArray(body.ids)) {
+    throw new HttpError(400, "A valid seen state is required.");
+  }
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+
+  const { data: saved, error: readError } = await supabaseAdmin
+    .from("workspace_team_seen")
+    .select("seen_before,seen_ids")
+    .eq("workspace_id", workspaceId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (readError) {
+    // Migration pas encore appliquée : le client garde son « vu » local.
+    if (isSchemaCacheMissingError(readError)) return sendJson(res, 200, { success: true, state: null });
+    throw dbError("workspace_team_seen.read", readError);
+  }
+
+  const savedSince = saved ? Date.parse(saved.seen_before) || 0 : 0;
+  const sentSince = Math.min(since, Date.now() + 24 * 60 * 60 * 1000);
+  const nextSince = saved && body.first_visit === true ? savedSince : Math.max(savedSince, sentSince);
+  const sentIds = body.ids.filter((value) => typeof value === "string" && value && value.length <= 100);
+  const ids = [...new Set([...(saved?.seen_ids || []), ...sentIds])].slice(-TEAM_SEEN_MAX_IDS);
+  // Une date qui avance couvre les anciens changements ouverts un par un.
+  const nextIds = nextSince > savedSince && sentIds.length === 0 ? [] : ids;
+
+  const { error } = await supabaseAdmin.from("workspace_team_seen").upsert({
+    workspace_id: workspaceId,
+    user_id: user.id,
+    seen_before: new Date(nextSince).toISOString(),
+    seen_ids: nextIds,
+    updated_at: new Date().toISOString(),
+  }, { onConflict: "workspace_id,user_id" });
+  if (error) throw dbError("workspace_team_seen.write", error);
+  sendJson(res, 200, { success: true, state: { since: nextSince, ids: nextIds } }, { "Cache-Control": "no-store, private" });
+}, { auth: true });
+
 // « Publier maintenant » sur TikTok / YouTube passe par leurs propres routes,
 // sans créer de post : le client l'annonce ici. Rien n'est publié par cette route.
 route("POST", "/api/workspaces/post-badges/announce", async ({ req, res, user }) => {
