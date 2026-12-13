@@ -5398,6 +5398,81 @@ route("GET", "/api/workspaces/channels", async ({ res, url, user }) => {
   sendJson(res, 200, { success: true, workspace_id: workspaceId, channels }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
 
+route("GET", "/api/workspaces/calendar-changes", async ({ res, url, user }) => {
+  const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
+
+  const requestedLimit = Number(url.searchParams.get("limit") || 100);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(200, Math.max(1, Math.trunc(requestedLimit)))
+    : 100;
+
+  // New posts and rescheduled posts are the calendar changes that teammates
+  // need to locate. Never include the current member's own actions.
+  const { data: activity, error: activityError } = await supabaseAdmin
+    .from("workspace_activity")
+    .select("id,actor_id,action,entity_id,metadata,created_at")
+    .eq("workspace_id", workspaceId)
+    .eq("entity_type", "post")
+    .in("action", ["post_created", "post_rescheduled"])
+    .neq("actor_id", user.id)
+    .not("actor_id", "is", null)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (activityError) throw dbError("workspace_activity.calendar_changes", activityError);
+
+  const activityRows = activity || [];
+  const postIds = [...new Set(activityRows.map((item) => item.entity_id).filter(Boolean))];
+  if (!postIds.length) {
+    sendJson(res, 200, { success: true, workspace_id: workspaceId, changes: [] }, {
+      "Cache-Control": "no-store, private",
+    });
+    return;
+  }
+
+  const [{ data: posts, error: postsError }, profiles] = await Promise.all([
+    supabaseAdmin.from("scheduled_posts")
+      .select("id,scheduled_at,network,title,status")
+      .eq("workspace_id", workspaceId)
+      .in("id", postIds),
+    getWorkspaceProfileMap(activityRows.map((item) => item.actor_id)),
+  ]);
+  if (postsError) throw dbError("scheduled_posts.calendar_changes", postsError);
+
+  const postById = new Map((posts || []).map((post) => [post.id, post]));
+  const seenPosts = new Set();
+  const changes = [];
+
+  // Activity is newest-first. Keep only the most recent team action per post,
+  // but use the post's current scheduled_at so the arrow points to its actual
+  // current position after one or more reschedules.
+  for (const item of activityRows) {
+    if (!item.entity_id || seenPosts.has(item.entity_id)) continue;
+    const post = postById.get(item.entity_id);
+    if (!post?.scheduled_at || post.status === "draft") continue;
+    seenPosts.add(item.entity_id);
+
+    const actor = profiles.get(item.actor_id);
+    changes.push({
+      id: item.id,
+      post_id: post.id,
+      action: item.action,
+      actor_id: item.actor_id,
+      actor_name: actor?.name || "Stone member",
+      actor_avatar_url: actor?.avatar_url || null,
+      network: post.network,
+      title: item.metadata?.title || post.title || "",
+      scheduled_at: post.scheduled_at,
+      changed_at: item.created_at,
+    });
+  }
+
+  sendJson(res, 200, { success: true, workspace_id: workspaceId, changes }, {
+    "Cache-Control": "no-store, private",
+  });
+}, { auth: true });
+
 route("GET", "/api/workspaces/activity", async ({ res, url, user }) => {
   const workspaceId = String(url.searchParams.get("workspace_id") || "").trim();
   if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
