@@ -7678,6 +7678,8 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
     post: {
       ...post,
       created_by: post.created_by || post.user_id,
+      created_by_name: profile(post.created_by || post.user_id).name,
+      created_by_avatar_url: profile(post.created_by || post.user_id).avatar_url,
       approval_status: post.approval_status || "not_required",
       approval_count: voteByMember.size,
       approval_total: memberIds.size,
