@@ -5325,8 +5325,14 @@ route("PATCH", "/api/workspaces/rename", async ({ req, res, user }) => {
   sendJson(res, 200, { success: true, workspace: data });
 }, { auth: true });
 
-route("GET", "/api/workspaces/channels", async ({ res, user }) => {
-  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+route("GET", "/api/workspaces/channels", async ({ res, url, user }) => {
+  const requestedWorkspaceId = String(url.searchParams.get("workspace_id") || "").trim();
+  if (!requestedWorkspaceId) {
+    throw new HttpError(400, "An active workspace id is required.", "WORKSPACE_REQUIRED");
+  }
+  // Resolve the explicitly selected workspace against the authenticated
+  // user's membership. Never fall back to a member's personal workspace.
+  const workspaceId = await resolveWorkspaceIdForUser(user.id, requestedWorkspaceId);
   await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor", "Viewer"]);
 
   // Only public account metadata leaves the backend. OAuth credentials remain
@@ -5389,7 +5395,7 @@ route("GET", "/api/workspaces/channels", async ({ res, user }) => {
     addChannel(row.provider, row, row.display_name);
   }
 
-  sendJson(res, 200, { success: true, channels }, { "Cache-Control": "no-store, private" });
+  sendJson(res, 200, { success: true, workspace_id: workspaceId, channels }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
 
 route("GET", "/api/workspaces/activity", async ({ res, url, user }) => {
