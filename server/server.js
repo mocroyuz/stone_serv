@@ -4950,10 +4950,32 @@ async function notifyWorkspaceOfPosts(workspaceId, actorId, posts) {
       type: POST_BADGE_TYPE,
       entityType: `channel:${post.network}:${post.channel_key || ""}`,
       entityId: post.id || null,
-      message: "A new post was added.",
+      message: String(post.title || "").trim().slice(0, 200) || "Untitled post",
       recipientIds,
     });
   }
+}
+
+// Les reprogrammations créent une notification dédiée dans la cloche de la BottomBar.
+// Le créateur est exclu par writeWorkspaceNotifications : seul le reste de l'équipe la reçoit.
+async function notifyWorkspaceOfPostRescheduled(workspaceId, actorId, post) {
+  const { data: members, error } = await supabaseAdmin
+    .from("workspace_members")
+    .select("user_id")
+    .eq("workspace_id", workspaceId);
+  if (error) {
+    console.warn("[workspace.notifications] Could not list members for reschedule:", error.message);
+    return;
+  }
+  await writeWorkspaceNotifications({
+    workspaceId,
+    actorId,
+    type: "post_rescheduled",
+    entityType: "post",
+    entityId: post.id,
+    message: String(post.title || "").trim().slice(0, 200) || "Untitled post",
+    recipientIds: (members || []).map((member) => member.user_id),
+  });
 }
 
 async function getWorkspaceProfileMap(userIds) {
@@ -5506,7 +5528,6 @@ route("GET", "/api/workspaces/notifications", async ({ res, url, user }) => {
     .select("id,actor_id,notification_type,entity_type,entity_id,message,read_at,created_at")
     .eq("workspace_id", workspaceId)
     .eq("recipient_id", user.id)
-    .not("notification_type", "eq", POST_BADGE_TYPE)
     .order("created_at", { ascending: false })
     .limit(50);
   if (error) throw dbError("workspace_notifications.list", error);
@@ -8322,6 +8343,10 @@ route("PUT", "/api/posts/schedule", async ({ req, res, user }) => {
     network: post.network,
     title: post.title || "",
     scheduled_at: patch.scheduled_at,
+  });
+  await notifyWorkspaceOfPostRescheduled(workspaceId, user.id, {
+    id: postId,
+    title: post.title || "",
   });
   sendJson(res, 200, { success: true, post: updated });
 }, { auth: true });
