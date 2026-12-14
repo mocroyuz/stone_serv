@@ -5,27 +5,66 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 
 const PORT = Number(process.env.PORT || process.env.MCP_PORT || 3001);
-const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/$/, "");
+const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
-const STONE_API_URL = (process.env.STONE_API_URL || process.env.PUBLIC_API_URL || "").replace(/\/$/, "");
-const MCP_BASE_URL = (process.env.MCP_BASE_URL || process.env.RENDER_EXTERNAL_URL || "https://stone-mcp.onrender.com").replace(/\/$/, "");
-const AUTH_ISSUER = `${SUPABASE_URL}/auth/v1`;
-const RESOURCE_METADATA_PATHS = ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"];
-const RESOURCE_METADATA_URL = `${MCP_BASE_URL}${RESOURCE_METADATA_PATHS[1]}`;
+const MCP_BASE_URL = (process.env.MCP_BASE_URL || "https://stone-mcp.onrender.com").replace(/\/$/, "");
+const AUTH_ISSUER = `${SUPABASE_URL?.replace(/\/$/, "")}/auth/v1`;
+const RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
 const MAX_BODY_BYTES = 1_000_000;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 120;
+const requestCounts = new Map();
 
 if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
   throw new Error("MCP requires SUPABASE_URL and SUPABASE_ANON_KEY");
 }
 
-const AUTH_OPTIONS = { auth: { persistSession: false, autoRefreshToken: false } };
-const authClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, AUTH_OPTIONS);
-const supabaseForToken = (token) =>
-  createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { ...AUTH_OPTIONS, global: { headers: { Authorization: `Bearer ${token}` } } });
+function supabaseForToken(token) {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: { headers: { Authorization: `Bearer ${token}` } },
+  });
+}
+
+const authClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: { persistSession: false, autoRefreshToken: false },
+});
+
+const ACCOUNT_TABLES = [
+  "instagram_accounts",
+  "tiktok_accounts",
+  "youtube_accounts",
+  "pinterest_accounts",
+  "threads_accounts",
+  "canva_accounts",
+  "dropbox_accounts",
+  "google_drive_accounts",
+  "google_photos_accounts",
+];
 
 function json(res, status, data, headers = {}) {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    ...headers,
+  });
   res.end(JSON.stringify(data));
+}
+
+function rateLimit(req, res) {
+  const now = Date.now();
+  const ip = req.socket.remoteAddress || "unknown";
+  const current = requestCounts.get(ip);
+  if (!current || now - current.startedAt >= RATE_WINDOW_MS) {
+    requestCounts.set(ip, { startedAt: now, count: 1 });
+    return false;
+  }
+  current.count += 1;
+  if (current.count <= RATE_MAX_REQUESTS) return false;
+  json(res, 429, { error: "Too many requests. Please retry shortly." }, {
+    "retry-after": String(Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - current.startedAt)) / 1000))),
+  });
+  return true;
 }
 
 async function authenticate(req) {
@@ -35,149 +74,143 @@ async function authenticate(req) {
   if (!token) return null;
   const { data, error } = await authClient.auth.getUser(token);
   if (error || !data?.user?.id) return null;
-  return { userId: data.user.id, token };
+  return { user: data.user, token };
 }
 
-const SECRET_FIELD = /token|secret|password|credential|key|authorization|cookie|session/i;
+const SECRET_FIELD = /token|secret|password|credential|api.?key|authorization|cookie|session/i;
 function sanitize(value) {
   if (Array.isArray(value)) return value.map(sanitize);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value).filter(([key]) => !SECRET_FIELD.test(key)).map(([key, item]) => [key, sanitize(item)])
-  );
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (SECRET_FIELD.test(key)) continue;
+    out[key] = sanitize(val);
+  }
+  return out;
 }
 
-// Message destiné à l'assistant ; les autres erreurs restent dans les logs.
-class ToolError extends Error {}
-
-const result = (data) => ({ structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] });
-
-const safely = (handler) => async (args) => {
-  try {
-    return result(await handler(args));
-  } catch (error) {
-    if (!(error instanceof ToolError)) console.error("MCP tool failed:", error?.message || error);
-    const text = error instanceof ToolError ? error.message : "Stone could not complete this request. Please try again.";
-    return { isError: true, content: [{ type: "text", text }] };
-  }
-};
-
-/** Appelle l'API Stone avec le jeton de l'utilisateur : elle applique rôles et 2FA. */
-async function stoneApi(path, token, workspaceId) {
-  if (!STONE_API_URL) throw new ToolError("This tool is not configured yet: STONE_API_URL is missing on the MCP server.");
-  const response = await fetch(`${STONE_API_URL}${path}`, {
-    headers: { Authorization: `Bearer ${token}`, "x-stone-workspace-id": workspaceId },
-    signal: AbortSignal.timeout(20_000),
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    if (response.status < 500 && body.error) throw new ToolError(body.error);
-    throw new Error(`Stone API ${path} returned ${response.status}`);
-  }
-  return body;
+function toolError(message) {
+  return { isError: true, content: [{ type: "text", text: message }] };
 }
 
-const workspaceIdInput = z.string().uuid().optional()
-  .describe("Workspace id from stone_list_workspaces. Defaults to the personal workspace.");
-
-function createMcp({ userId, token }) {
+function createMcp(userId, token) {
   const db = supabaseForToken(token);
-  const server = new McpServer({ name: "Stone", version: "0.2.0" });
-  const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+  const server = new McpServer({ name: "Stone", version: "1.0.0" });
 
-  async function listWorkspaces() {
-    const { data: memberships, error } = await db.from("workspace_members").select("workspace_id,role").eq("user_id", userId);
-    if (error) throw error;
-    if (!memberships.length) return [];
-    const { data: workspaces, error: workspaceError } = await db.from("workspaces")
-      .select("id,name,kind,owner_id").in("id", memberships.map((item) => item.workspace_id));
-    if (workspaceError) throw workspaceError;
-    const roles = new Map(memberships.map((item) => [item.workspace_id, item.role]));
-    return workspaces.map((item) => ({ ...item, role: roles.get(item.id) }));
-  }
-
-  async function resolveWorkspace(requestedId) {
-    const workspaces = await listWorkspaces();
-    const found = workspaces.find((item) =>
-      requestedId ? item.id === requestedId : item.kind === "personal" && item.owner_id === userId);
-    if (!found) throw new ToolError(requestedId ? "You are not a member of this workspace." : "No personal workspace was found.");
-    return found.id;
-  }
-
+  // Workspace discovery is always scoped by the caller's authenticated JWT.
   server.registerTool("stone_list_workspaces", {
-    title: "List workspaces",
-    description: "List the Stone workspaces (personal and shared) the user belongs to, with their role in each.",
+    description: "List only Stone workspaces the authenticated user belongs to. Returns IDs needed by other workspace-scoped tools.",
     inputSchema: {},
-    annotations: readOnly,
-  }, safely(async () => ({
-    workspaces: (await listWorkspaces()).map(({ id, name, kind, role }) => ({ id, name, kind, role })),
-  })));
+  }, async () => {
+    const { data, error } = await db
+      .from("workspaces")
+      .select("id,name,kind,owner_id,created_at")
+      .order("created_at", { ascending: true })
+      .limit(100);
+    if (error) return toolError("Stone could not retrieve your workspaces. Check your account permissions and try again.");
+    return {
+      structuredContent: { workspaces: sanitize(data || []) },
+      content: [{ type: "text", text: `Found ${(data || []).length} accessible workspace(s).` }],
+    };
+  });
 
   server.registerTool("stone_list_posts", {
-    title: "List posts",
-    description: "List the posts of a Stone workspace, newest first. Can filter by status and by scheduled date.",
+    description: "List posts belonging to one explicitly selected Stone workspace. Workspace membership is enforced by Supabase RLS.",
     inputSchema: {
-      workspace_id: workspaceIdInput,
-      status: z.enum(["draft", "scheduled", "external", "publishing", "published", "failed"]).optional(),
-      from: z.string().datetime({ offset: true }).optional().describe("Only posts scheduled at or after this ISO date."),
-      to: z.string().datetime({ offset: true }).optional().describe("Only posts scheduled before this ISO date."),
+      workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
+      status: z.enum(["draft", "scheduled", "published", "failed"]).optional(),
       limit: z.number().int().min(1).max(100).default(25),
     },
-    annotations: readOnly,
-  }, safely(async ({ workspace_id, status, from, to, limit }) => {
-    const workspaceId = await resolveWorkspace(workspace_id);
-    let query = db.from("scheduled_posts").select("*").eq("workspace_id", workspaceId);
+  }, async ({ workspace_id, status, limit }) => {
+    let query = db
+      .from("scheduled_posts")
+      .select("*")
+      .eq("workspace_id", workspace_id)
+      .order("created_at", { ascending: false })
+      .limit(limit);
     if (status) query = query.eq("status", status);
-    if (from) query = query.gte("scheduled_at", from);
-    if (to) query = query.lt("scheduled_at", to);
-    const { data, error } = await query.order("created_at", { ascending: false }).limit(limit);
-    if (error) throw error;
-    return { workspace_id: workspaceId, posts: sanitize(data || []) };
-  }));
+    const { data, error } = await query;
+    if (error) return toolError("Stone could not retrieve posts from that workspace. Verify workspace access and try again.");
+    return {
+      structuredContent: { workspace_id, posts: sanitize(data || []) },
+      content: [{ type: "text", text: `Retrieved ${(data || []).length} post(s) from the selected workspace.` }],
+    };
+  });
 
   server.registerTool("stone_connected_channels", {
-    title: "List connected channels",
-    description: "List the social channels connected to a Stone workspace. Never returns access tokens.",
-    inputSchema: { workspace_id: workspaceIdInput },
-    annotations: readOnly,
-  }, safely(async ({ workspace_id }) => {
-    const workspaceId = await resolveWorkspace(workspace_id);
-    const body = await stoneApi(`/api/workspaces/channels?workspace_id=${encodeURIComponent(workspaceId)}`, token, workspaceId);
+    description: "List social accounts connected to one explicitly selected Stone workspace. Never returns access tokens or credentials.",
+    inputSchema: {
+      workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
+    },
+  }, async ({ workspace_id }) => {
+    const results = await Promise.all(ACCOUNT_TABLES.map(async (table) => {
+      const { data, error } = await db
+        .from(table)
+        .select("*")
+        .eq("workspace_id", workspace_id)
+        .limit(10);
+      if (error) return { platform: table.replace("_accounts", ""), connected: false, unavailable: true };
+      return (data || []).map((row) => ({
+        platform: table.replace("_accounts", ""),
+        connected: true,
+        account_name: row.username || row.name || row.account_name || row.channel_name || row.display_name || null,
+        profile_url: row.profile_url || row.url || null,
+      }));
+    }));
+    const channels = results.flat();
     return {
-      workspace_id: workspaceId,
-      channels: (body.channels || []).map(({ key, handle }) => ({ platform: key, account_name: handle })),
+      structuredContent: { workspace_id, channels: sanitize(channels) },
+      content: [{ type: "text", text: `Checked ${ACCOUNT_TABLES.length} account providers in the selected workspace.` }],
     };
-  }));
+  });
 
   server.registerTool("stone_list_ideas", {
-    title: "List ideas",
-    description: "List the content ideas saved in a Stone workspace.",
-    inputSchema: { workspace_id: workspaceIdInput, limit: z.number().int().min(1).max(100).default(25) },
-    annotations: readOnly,
-  }, safely(async ({ workspace_id, limit }) => {
-    const workspaceId = await resolveWorkspace(workspace_id);
-    const body = await stoneApi("/api/ideas", token, workspaceId);
-    return { workspace_id: workspaceId, ideas: sanitize((body.ideas || []).slice(0, limit)) };
-  }));
+    description: "List content ideas saved in one Stone workspace.",
+    inputSchema: {
+      workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
+      limit: z.number().int().min(1).max(100).default(25),
+    },
+  }, async ({ workspace_id, limit }) => {
+    const { data, error } = await db
+      .from("workspace_ideas")
+      .select("id,title,description,image_url,group_id,tag_ids,created_by,created_at,updated_at")
+      .eq("workspace_id", workspace_id)
+      .order("created_at", { ascending: false })
+      .limit(limit);
+    if (error) return toolError("Stone could not retrieve ideas from that workspace. Verify workspace access and try again.");
+    return {
+      structuredContent: { workspace_id, ideas: sanitize(data || []) },
+      content: [{ type: "text", text: `Retrieved ${(data || []).length} content idea(s).` }],
+    };
+  });
+
+  server.registerTool("stone_list_tags", {
+    description: "List tags available in one Stone workspace.",
+    inputSchema: {
+      workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
+    },
+  }, async ({ workspace_id }) => {
+    const { data, error } = await db
+      .from("tags")
+      .select("id,name,color,created_at")
+      .eq("workspace_id", workspace_id)
+      .order("name", { ascending: true })
+      .limit(200);
+    if (error) return toolError("Stone could not retrieve tags from that workspace. Verify workspace access and try again.");
+    return {
+      structuredContent: { workspace_id, tags: sanitize(data || []) },
+      content: [{ type: "text", text: `Retrieved ${(data || []).length} tag(s) from the selected workspace.` }],
+    };
+  });
 
   return server;
 }
 
-async function readBody(req) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) return null;
-    chunks.push(chunk);
+const httpServer = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "/health") {
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.0.0" });
   }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-async function handle(req, res) {
-  const { pathname } = new URL(req.url, "http://localhost");
-  if (req.method === "GET" && pathname === "/health") return json(res, 200, { status: "ok", service: "stone-mcp" });
-  if (req.method === "GET" && RESOURCE_METADATA_PATHS.includes(pathname)) {
+  if (req.method === "GET" && req.url === "/.well-known/oauth-protected-resource") {
     return json(res, 200, {
       resource: `${MCP_BASE_URL}/mcp`,
       authorization_servers: [AUTH_ISSUER],
@@ -185,37 +218,43 @@ async function handle(req, res) {
       resource_documentation: "https://stone-prod.vercel.app",
     });
   }
-  if (pathname !== "/mcp") return json(res, 404, { error: "Not found" });
+  if (req.method !== "POST" || req.url !== "/mcp") {
+    return json(res, 404, { error: "Not found" });
+  }
+  if (rateLimit(req, res)) return;
 
   const auth = await authenticate(req);
   if (!auth) {
-    return json(res, 401, { error: "Bearer token required or invalid" },
-      { "WWW-Authenticate": `Bearer resource_metadata="${RESOURCE_METADATA_URL}"` });
+    return json(res, 401, { error: "Bearer token required or invalid" }, {
+      "www-authenticate": `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
+    });
   }
-  if (req.method !== "POST") return json(res, 405, { error: "Method not allowed" }, { Allow: "POST" });
 
-  const body = await readBody(req);
-  if (body === null) return json(res, 413, { error: "Request too large" });
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return json(res, 400, { error: "Invalid JSON" });
-  }
-  // Sans état : un serveur et un transport par requête.
-  const server = createMcp(auth);
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  res.on("close", () => { void transport.close(); void server.close(); });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, parsed);
-}
-
-http.createServer((req, res) => {
-  handle(req, res).catch((error) => {
-    console.error("MCP request failed:", error?.message || error);
-    if (!res.headersSent) json(res, 500, { error: "MCP request failed" });
+  let body = "";
+  let tooLarge = false;
+  req.on("data", (chunk) => {
+    body += chunk;
+    if (Buffer.byteLength(body) > MAX_BODY_BYTES) {
+      tooLarge = true;
+      json(res, 413, { error: "Request body is too large." });
+      req.destroy();
+    }
   });
-}).listen(PORT, "0.0.0.0", () => {
+  req.on("end", async () => {
+    if (tooLarge || res.writableEnded) return;
+    try {
+      const parsed = JSON.parse(body || "{}");
+      const server = createMcp(auth.user.id, auth.token);
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, parsed);
+    } catch (error) {
+      console.error("MCP request failed:", error?.message || error);
+      if (!res.headersSent) json(res, 500, { error: "MCP request failed" });
+    }
+  });
+});
+
+httpServer.listen(PORT, "0.0.0.0", () => {
   console.log("Stone MCP server listening on", PORT);
-  if (!STONE_API_URL) console.warn("STONE_API_URL is not set: channel and idea tools are unavailable.");
 });
