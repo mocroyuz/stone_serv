@@ -4,19 +4,29 @@ This MCP service is an independently deployable read-only companion service. It 
 
 ## Start
 - Install dependencies from this directory's parent: `npm install`
-- Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `MCP_PORT` (optional; default 3001)
+- Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `STONE_API_URL` (public URL of the Stone API) and `MCP_PORT` (optional; default 3001)
 - Start: `node mcp/server.js`
+- Test: `npm test`
 
 ## Endpoints
 - `GET /health`
+- `GET /.well-known/oauth-protected-resource` (and `/mcp` suffix)
 - `POST /mcp` (Streamable HTTP, bearer token required)
 
-## Initial tools
-- `stone_list_posts`: list posts for the authenticated user
-- `stone_connected_channels`: check connected social channel tables without returning credentials
+## Tools (all read-only)
+- `stone_list_workspaces`: personal and shared workspaces, with the user's role
+- `stone_list_posts`: posts of a workspace (status and date filters)
+- `stone_connected_channels`: connected social accounts (needs `STONE_API_URL`)
+- `stone_list_ideas`: content ideas (needs `STONE_API_URL`)
 
-This initial iteration is read-only. Scheduling, edits, deletion, immediate publishing, and OAuth client registration are intentionally not exposed yet. Deploy as a separate Render service using the existing backend repository, root directory `server`, start command `node mcp/server.js`. Configure MCP clients with the service URL ending in `/mcp` and an appropriately scoped user's access token. Do not use service-role credentials in MCP clients.
+Scheduling, edits, deletion and publishing are intentionally not exposed yet.
 
+## Connecting from Claude (OAuth)
+Claude custom connectors sign in with OAuth. This server already publishes the resource metadata; two things are still needed:
+1. Enable the OAuth 2.1 server (and dynamic client registration) in the Supabase dashboard, under Authentication > OAuth Server.
+2. Add a consent page to the Stone web app and set its path in the same Supabase settings.
+
+Guide: https://supabase.com/docs/guides/auth/oauth-server/mcp-authentication
 
 ## Render deployment (separate service)
 Do not change the existing `stone_serv` service: it runs the Stone API on the same root directory and cannot run both processes as one service.
@@ -32,14 +42,12 @@ Create a **new Render Web Service** from this repository:
 Required environment variables (copy from the existing Stone backend environment in Render; never paste secrets into GitHub):
 - `SUPABASE_URL`
 - `SUPABASE_ANON_KEY`
+- `STONE_API_URL`
 
 Render assigns the port; this service reads `MCP_PORT` if set, otherwise 3001. Configure the service's start command as above. After deployment, check `/health` and configure the MCP client to use `/mcp`.
 
-## Security / validation checklist
-- Requests must include a valid Supabase user access token in the Authorization Bearer header.
-- Queries are executed with that user's JWT so database Row Level Security remains enforced.
-- Posts are user-ID scoped and sanitized to omit fields whose names indicate secrets.
-- Channel tools return only account labels, never credential values.
-- Confirm each relevant table's RLS policies and columns in Supabase before enabling access.
-- This prototype uses stateless Streamable HTTP and currently accepts POST requests only.
-- Before public release, add rate limiting, audit logging, tool schemas with explicit post fields, and tests for unauthorized access and cross-user isolation.
+## Security notes
+- Requests need a valid Supabase access token; database reads run with that token, so Row Level Security applies.
+- Channels and ideas go through the Stone API, which enforces workspace roles and two-factor verification.
+- Channel tools return account names only, never credentials.
+- Before public release: add rate limiting and audit logging.
