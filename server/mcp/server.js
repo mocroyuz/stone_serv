@@ -8,6 +8,7 @@ const PORT = Number(process.env.PORT || process.env.MCP_PORT || 3001);
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const MCP_BASE_URL = (process.env.MCP_BASE_URL || "https://stone-mcp.onrender.com").replace(/\/$/, "");
+const STONE_API_URL = (process.env.STONE_API_URL || "https://stone-serv.onrender.com").replace(/\/$/, "");
 const AUTH_ISSUER = `${SUPABASE_URL?.replace(/\/$/, "")}/auth/v1`;
 const RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
 const MAX_BODY_BYTES = 1_000_000;
@@ -138,29 +139,42 @@ function createMcp(userId, token) {
   });
 
   server.registerTool("stone_connected_channels", {
-    description: "List social accounts connected to one explicitly selected Stone workspace. Never returns access tokens or credentials.",
+    description: "List social accounts connected to one explicitly selected Stone workspace, including supported legacy and social_accounts providers. Never returns access tokens or credentials.",
     inputSchema: {
       workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
     },
   }, async ({ workspace_id }) => {
-    const results = await Promise.all(ACCOUNT_TABLES.map(async (table) => {
-      const { data, error } = await db
-        .from(table)
-        .select("*")
-        .eq("workspace_id", workspace_id)
-        .limit(10);
-      if (error) return { platform: table.replace("_accounts", ""), connected: false, unavailable: true };
-      return (data || []).map((row) => ({
-        platform: table.replace("_accounts", ""),
-        connected: true,
-        account_name: row.username || row.name || row.account_name || row.channel_name || row.display_name || null,
-        profile_url: row.profile_url || row.url || null,
-      }));
-    }));
-    const channels = results.flat();
+    // Use Stone's authenticated workspace endpoint. It checks membership and
+    // returns only public profile metadata, including providers stored in
+    // social_accounts, without exposing encrypted OAuth credentials.
+    let response;
+    try {
+      response = await fetch(
+        `${STONE_API_URL}/api/workspaces/channels?workspace_id=${encodeURIComponent(workspace_id)}`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          },
+          signal: AbortSignal.timeout(15_000),
+        }
+      );
+    } catch {
+      return toolError("Stone's API could not be reached. Please retry in a moment.");
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload?.success || payload.workspace_id !== workspace_id) {
+      return toolError(
+        response.status === 403 || response.status === 404
+          ? "You do not have access to that Stone workspace."
+          : "Stone could not retrieve channels for that workspace. Verify access and try again."
+      );
+    }
+    const channels = Array.isArray(payload.channels) ? payload.channels : [];
     return {
       structuredContent: { workspace_id, channels: sanitize(channels) },
-      content: [{ type: "text", text: `Checked ${ACCOUNT_TABLES.length} account providers in the selected workspace.` }],
+      content: [{ type: "text", text: `Found ${channels.length} connected channel(s) in the selected workspace.` }],
     };
   });
 
