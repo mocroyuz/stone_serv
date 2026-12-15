@@ -8324,6 +8324,62 @@ route("POST", "/api/posts/comments", async ({ req, res, user }) => {
   });
 }, { auth: true });
 
+route("PATCH", "/api/posts", async ({ req, res, user }) => {
+  const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
+  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const body = await getJsonBody(req);
+  const postId = String(body.id || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
+    throw new HttpError(400, "A valid post id is required.", "POST_ID_REQUIRED");
+  }
+
+  const patch = {};
+  if (Object.hasOwn(body, "title")) {
+    const title = String(body.title ?? "").trim();
+    if (title.length > 500) throw new HttpError(400, "Post title is limited to 500 characters.", "POST_TITLE_INVALID");
+    patch.title = title;
+  }
+  if (Object.hasOwn(body, "content")) {
+    const content = String(body.content ?? "");
+    if (content.length > 100000) throw new HttpError(400, "Post content is too long.", "POST_CONTENT_INVALID");
+    patch.content = content;
+  }
+  if (!Object.keys(patch).length) {
+    throw new HttpError(400, "Provide a title or content to update.", "POST_UPDATE_EMPTY");
+  }
+
+  const { data: current, error: lookupError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .select("id,status,network,title")
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (lookupError) throw dbError("scheduled_posts.edit lookup", lookupError);
+  if (!current) throw new HttpError(404, "Post not found in this workspace.", "POST_NOT_FOUND");
+  if (["published", "publishing"].includes(current.status)) {
+    throw new HttpError(409, "Published or currently publishing posts cannot be edited.", "POST_NOT_EDITABLE");
+  }
+
+  patch.updated_at = new Date().toISOString();
+  const { data: updated, error: updateError } = await supabaseAdmin
+    .from("scheduled_posts")
+    .update(patch)
+    .eq("id", postId)
+    .eq("workspace_id", workspaceId)
+    .eq("status", current.status)
+    .select("id,workspace_id,network,title,content,status,scheduled_at,approval_status,updated_at")
+    .maybeSingle();
+  if (updateError) throw dbError("scheduled_posts.edit", updateError);
+  if (!updated) throw new HttpError(409, "This post changed in the meantime. Refresh and try again.", "POST_CHANGED");
+
+  await writeWorkspaceActivity(workspaceId, user.id, "post_edited", "post", postId, {
+    network: current.network,
+    title: updated.title || "",
+    changed_fields: Object.keys(patch).filter((key) => key !== "updated_at"),
+  });
+  sendJson(res, 200, { success: true, post: updated });
+}, { auth: true });
+
 route("GET", "/api/posts", async ({ res, url, user }) => {
   let q = supabaseAdmin
     .from("scheduled_posts")
