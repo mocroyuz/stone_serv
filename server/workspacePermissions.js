@@ -10,7 +10,7 @@ export const WORKSPACE_PERMISSIONS = {
   publish: ["Owner", "Admin", "Editor"],
 };
 
-// Rôles qui peuvent publier sans relecture quand la validation est activée.
+// Rôles autorisés à approuver les publications des Editors et à publier directement.
 export const APPROVER_ROLES = ["Owner", "Admin"];
 
 const CHANNELS = [
