@@ -20,8 +20,10 @@ const token = (user) => {
 };
 
 let db, fake, proc, base, logs = "";
+const oauthRequests = [];
 
 function reset() {
+  oauthRequests.length = 0;
   db = {
     workspaces: [{ id: WS, name: "Team", kind: "shared", owner_id: USERS.Owner.id, require_post_approval: false }],
     workspace_members: ["Owner", "Admin", "Editor", "Viewer"].map((role) => ({
@@ -62,6 +64,29 @@ before(async () => {
         res.end(value === undefined ? "" : JSON.stringify(value));
       };
       const asUser = (u) => ({ ...u, aud: "authenticated", app_metadata: {}, user_metadata: {}, factors: [] });
+      if (url.pathname.startsWith("/auth/v1/oauth/authorizations/")) {
+        const parts = url.pathname.split("/");
+        const authorizationId = parts[5];
+        const decision = parts[6] === "consent" ? JSON.parse(body || "{}").action : null;
+        oauthRequests.push({
+          method: req.method,
+          authorizationId,
+          authorization: req.headers.authorization,
+          apikey: req.headers.apikey,
+          decision,
+        });
+        if (req.method === "GET") {
+          return json(200, {
+            authorization_id: authorizationId,
+            client: { name: "Stone AI test client", uri: "https://ai.example" },
+            scope: "openid email profile",
+          });
+        }
+        if (req.method === "POST" && ["approve", "deny"].includes(decision)) {
+          return json(200, { redirect_url: `https://ai.example/callback?decision=${decision}` });
+        }
+        return json(400, { message: "Invalid consent action" });
+      }
       if (url.pathname === "/auth/v1/user") {
         let sub = null;
         try {
@@ -154,6 +179,35 @@ async function call(role, method, pathname, body) {
   const data = await res.json().catch(() => ({}));
   return { status: res.status, code: data.code, data };
 }
+
+test("MCP OAuth consent details use the authenticated user JWT directly", async () => {
+  const authorizationId = "test-authorization-123";
+  const result = await call("Owner", "GET", `/api/mcp/oauth/authorization-details?authorization_id=${authorizationId}`);
+  assert.equal(result.status, 200);
+  assert.equal(result.data.authorization.authorization_id, authorizationId);
+  assert.deepEqual(oauthRequests.at(-1), {
+    method: "GET",
+    authorizationId,
+    authorization: `Bearer ${token(USERS.Owner)}`,
+    apikey: "anon",
+    decision: null,
+  });
+});
+
+test("MCP OAuth consent decisions return the provider redirect URL", async () => {
+  const authorizationId = "test-authorization-456";
+  for (const decision of ["approve", "deny"]) {
+    const result = await call("Owner", "POST", "/api/mcp/oauth/decision", {
+      authorization_id: authorizationId,
+      decision,
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.redirect_url, `https://ai.example/callback?decision=${decision}`);
+    assert.equal(oauthRequests.at(-1).method, "POST");
+    assert.equal(oauthRequests.at(-1).authorization, `Bearer ${token(USERS.Owner)}`);
+    assert.equal(oauthRequests.at(-1).decision, decision);
+  }
+});
 
 test("a Viewer cannot publish, reply or use the team's storage", async () => {
   for (const pathname of ["/api/tiktok/publish", "/api/youtube/publish", "/api/youtube/comments/reply", "/api/dropbox/upload"]) {
