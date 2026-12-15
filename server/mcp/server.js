@@ -107,7 +107,7 @@ async function authenticate(req) {
     });
     return null;
   }
-  logMcp("authentication_succeeded", { userId: data.user.id });
+  logMcp("authentication_succeeded");
   return { user: data.user, token };
 }
 
