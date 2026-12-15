@@ -55,7 +55,11 @@ function json(res, status, data, headers = {}) {
 
 function requestPath(req) {
   try {
-    return new URL(req.url || "/", MCP_BASE_URL).pathname.replace(/\/+$/, "") || "/";
+    let pathname = new URL(req.url || "/", MCP_BASE_URL).pathname;
+    while (pathname.length > 1 && pathname.endsWith("/")) {
+      pathname = pathname.slice(0, -1);
+    }
+    return pathname;
   } catch {
     return "/";
   }
@@ -66,11 +70,13 @@ function logMcp(event, details = {}) {
 }
 
 function safeError(error) {
-  return String(error?.message || error || "Unknown error")
-    .replace(/Bearer\s+[^\s]+/gi, "Bearer [redacted]")
-    .slice(0, 240);
+  const message = String(error?.message || error || "Unknown error");
+  const marker = message.toLowerCase().indexOf("bearer ");
+  if (marker === -1) return message.slice(0, 240);
+  const end = message.indexOf(" ", marker + 7);
+  const redacted = message.slice(0, marker) + "Bearer [redacted]" + (end === -1 ? "" : message.slice(end));
+  return redacted.slice(0, 240);
 }
-
 function rateLimit(req, res) {
   const now = Date.now();
   const ip = req.socket.remoteAddress || "unknown";
