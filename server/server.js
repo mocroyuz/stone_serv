@@ -8907,6 +8907,46 @@ route("GET", "/api/user/export", async ({ res, user, token }) => {
 }, { auth: true });
 
 // ============================================================
+// ROUTES — MCP OAUTH CONSENT (Supabase OAuth 2.1)
+// ============================================================
+function createUserOAuthClient(token) {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: serverAuthOptions,
+    global: { headers: { Authorization: `Bearer ${token}` } },
+  });
+}
+
+route("GET", "/api/mcp/oauth/authorization-details", async ({ url, res, token }) => {
+  const authorizationId = String(url.searchParams.get("authorization_id") || "").trim();
+  if (!authorizationId || authorizationId.length > 512) {
+    throw new HttpError(400, "Missing or invalid authorization_id", "OAUTH_AUTHORIZATION_ID_INVALID");
+  }
+  const client = createUserOAuthClient(token);
+  const { data, error } = await client.auth.oauth.getAuthorizationDetails(authorizationId);
+  if (error || !data) {
+    throw new HttpError(400, "This authorization request is invalid or has expired. Please reconnect from your AI application.", "OAUTH_AUTHORIZATION_INVALID");
+  }
+  sendJson(res, 200, { success: true, authorization: data });
+}, { auth: true });
+
+route("POST", "/api/mcp/oauth/decision", async ({ req, res, token }) => {
+  const body = await getJsonBody(req);
+  const authorizationId = String(body.authorization_id || "").trim();
+  const decision = String(body.decision || "").trim();
+  if (!authorizationId || authorizationId.length > 512 || !["approve", "deny"].includes(decision)) {
+    throw new HttpError(400, "Invalid OAuth authorization decision", "OAUTH_DECISION_INVALID");
+  }
+  const client = createUserOAuthClient(token);
+  const result = decision === "approve"
+    ? await client.auth.oauth.approveAuthorization(authorizationId)
+    : await client.auth.oauth.denyAuthorization(authorizationId);
+  if (result.error || !result.data?.redirect_url) {
+    throw new HttpError(400, "Stone could not complete this authorization. Please retry from your AI application.", "OAUTH_DECISION_FAILED");
+  }
+  sendJson(res, 200, { success: true, redirect_url: result.data.redirect_url });
+}, { auth: true });
+
+// ============================================================
 // ROUTES — UTILISATEUR
 // ============================================================
 route("GET", "/api/user", ({ res, user }) => {
