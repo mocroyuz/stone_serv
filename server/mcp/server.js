@@ -474,7 +474,7 @@ function createMcp(userId, token) {
 
 const httpServer = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.0.0" });
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.1.0" });
   }
   if (req.method === "GET" && req.url === "/.well-known/oauth-protected-resource") {
     return json(res, 200, {
