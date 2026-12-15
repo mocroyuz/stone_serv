@@ -197,6 +197,27 @@ test("workspace post approval cannot be enabled or disabled through the API", as
   }
 });
 
+test("only an Owner or Admin can approve a pending Editor post", async () => {
+  db.scheduled_posts = [post({
+    approval_status: "pending",
+    approval_requested_at: new Date().toISOString(),
+  })];
+
+  const editorResult = await call("Editor", "PATCH", "/api/posts/collaboration", {
+    post_id: POST,
+    action: "approve",
+  });
+  assert.deepEqual([editorResult.status, editorResult.code], [403, "WORKSPACE_APPROVAL_FORBIDDEN"]);
+  assert.equal(db.scheduled_posts[0].approval_status, "pending");
+
+  const ownerResult = await call("Owner", "PATCH", "/api/posts/collaboration", {
+    post_id: POST,
+    action: "approve",
+  });
+  assert.equal(ownerResult.status, 200);
+  assert.equal(db.scheduled_posts[0].approval_status, "approved");
+});
+
 test("a non-member cannot target the workspace", async () => {
   assert.equal((await call("Guest", "GET", "/api/tags")).code, "WORKSPACE_FORBIDDEN");
 });
