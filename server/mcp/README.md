@@ -71,11 +71,13 @@ Configure a remote MCP server using:
 
 - URL: `https://stone-mcp.onrender.com/mcp`
 - Transport: Streamable HTTP
-- Authorization: Bearer token using the signed-in Stone user's Supabase access token
+- Authentication: OAuth through the Stone Supabase Auth authorization server
 
-Never use the Supabase service-role key as an AI client credential. Do not paste access tokens into public prompts, source code, Git commits, or shared documents. Use the AI client's secure credential/header configuration.
+Supabase Auth handles OAuth discovery, dynamic client registration (when enabled in the Supabase OAuth Server settings), and the authorization-code flow with PKCE. The MCP service validates the resulting Supabase user access token on every request. The MCP service does not run a separate OAuth authorization server or maintain its own client registrations.
 
-Some AI clients require OAuth authorization rather than a manually supplied Bearer token. Those clients need a dedicated OAuth authorization flow before they can connect; the current service accepts user Bearer tokens and does not implement dynamic OAuth client registration.
+For ChatGPT, add the remote MCP server using the URL above and complete the Stone authorization flow when prompted. Keep dynamic client registration enabled in Supabase if the client uses it. Do not substitute the Supabase service-role key for a user token.
+
+Never paste access tokens into public prompts, source code, Git commits, or shared documents. OAuth credentials and tokens should remain in the AI client's secure connection flow.
 
 ## Deploy on Render
 
