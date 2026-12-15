@@ -164,7 +164,7 @@ test("reads channels through the Stone API and relays its refusals", async () =>
   const channels = await call("stone_connected_channels", { workspace_id: TEAM });
   assert.deepEqual(channels.structuredContent.channels, [{ platform: "x", account_name: "stone" }]);
   assert.equal(apiCalls.at(-1).workspace, TEAM);
-  const ideas = await call("stone_list_ideas");
+  const ideas = await call("stone_list_ideas", { workspace_id: TEAM });
   assert.equal(ideas.isError, true);
   assert.match(ideas.content[0].text, /Two-factor/);
 });
