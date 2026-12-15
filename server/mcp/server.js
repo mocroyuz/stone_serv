@@ -10,6 +10,7 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const MCP_BASE_URL = (process.env.MCP_BASE_URL || "https://stone-mcp.onrender.com").replace(/\/$/, "");
 const STONE_API_URL = (process.env.STONE_API_URL || "https://stone-serv.onrender.com").replace(/\/$/, "");
 const AUTH_ISSUER = `${SUPABASE_URL?.replace(/\/$/, "")}/auth/v1`;
+const AUTHORIZATION_SERVER_METADATA_URL = `${SUPABASE_URL?.replace(/\/$/, "")}/.well-known/oauth-authorization-server/auth/v1`;
 const RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
 const MAX_BODY_BYTES = 1_000_000;
 const RATE_WINDOW_MS = 60_000;
@@ -96,7 +97,7 @@ function toolError(message) {
 
 function createMcp(userId, token) {
   const db = supabaseForToken(token);
-  const server = new McpServer({ name: "Stone", version: "1.1.0" });
+  const server = new McpServer({ name: "Stone", version: "1.2.0" });
 
   async function hasWorkspaceAccess(workspaceId) {
     const { data: membership, error: membershipError } = await db
@@ -474,14 +475,16 @@ function createMcp(userId, token) {
 
 const httpServer = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.1.0" });
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.0" });
   }
   if (req.method === "GET" && req.url === "/.well-known/oauth-protected-resource") {
     return json(res, 200, {
       resource: `${MCP_BASE_URL}/mcp`,
       authorization_servers: [AUTH_ISSUER],
-      scopes_supported: ["openid", "email"],
+      scopes_supported: ["openid", "email", "profile"],
+      bearer_methods_supported: ["header"],
       resource_documentation: "https://stone-prod.vercel.app",
+      authorization_server_metadata: AUTHORIZATION_SERVER_METADATA_URL,
     });
   }
   if (req.method !== "POST" || req.url !== "/mcp") {
