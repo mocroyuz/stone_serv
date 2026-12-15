@@ -4805,19 +4805,11 @@ async function requireWorkspaceRole(workspaceId, userId, allowedRoles) {
 async function assertWorkspacePermission(workspaceId, userId, permission) {
   const { role } = await requireWorkspaceRole(workspaceId, userId, WORKSPACE_PERMISSIONS[permission]);
   if (permission !== "publish" || APPROVER_ROLES.includes(role)) return;
-  const { data: workspace, error } = await supabaseAdmin
-    .from("workspaces")
-    .select("require_post_approval")
-    .eq("id", workspaceId)
-    .single();
-  if (error) throw dbError("workspaces.publish approval setting", error);
-  if (workspace?.require_post_approval) {
-    throw new HttpError(
-      403,
-      "This workspace requires approval. Ask an Owner or Admin to publish this post, or save it as a draft.",
-      "WORKSPACE_APPROVAL_REQUIRED"
-    );
-  }
+  throw new HttpError(
+    403,
+    "Posts created by Editors must be approved before publishing. Ask an Owner or Admin to approve this post.",
+    "WORKSPACE_APPROVAL_REQUIRED"
+  );
 }
 
 // Retire une adresse des invitations d'un espace (refus, départ, exclusion).
@@ -5675,25 +5667,16 @@ route("POST", "/api/workspaces/post-badges/announce", async ({ req, res, user })
   sendJson(res, 200, { success: true });
 }, { auth: true });
 
-route("PATCH", "/api/workspaces/settings", async ({ req, res, user }) => {
+route("PATCH", "/api/workspaces/settings", async ({ req, user }) => {
   const body = await getJsonBody(req);
   const workspaceId = String(body.workspace_id || "").trim();
-  if (!workspaceId || typeof body.require_post_approval !== "boolean") {
-    throw new HttpError(400, "A workspace and a valid approval setting are required.");
-  }
+  if (!workspaceId) throw new HttpError(400, "A workspace id is required.");
   await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin"]);
-  const { data, error } = await supabaseAdmin
-    .from("workspaces")
-    .update({ require_post_approval: body.require_post_approval, updated_at: new Date().toISOString() })
-    .eq("id", workspaceId)
-    .select("id,require_post_approval")
-    .maybeSingle();
-  if (error) throw dbError("workspaces.settings.update", error);
-  if (!data) throw new HttpError(404, "Workspace not found.", "WORKSPACE_NOT_FOUND");
-  await writeWorkspaceActivity(workspaceId, user.id, "workspace_approval_setting_updated", "workspace", workspaceId, {
-    require_post_approval: data.require_post_approval,
-  });
-  sendJson(res, 200, { success: true, require_post_approval: data.require_post_approval });
+  throw new HttpError(
+    409,
+    "Post approval is a fixed rule for collaborative workspaces and cannot be changed.",
+    "WORKSPACE_APPROVAL_FIXED"
+  );
 }, { auth: true });
 
 route("POST", "/api/workspaces/avatar", async ({ req, res, user }) => {
@@ -7754,15 +7737,10 @@ async function createPost({ req, res, user }) {
     requestContext.workspaceId = workspaceId;
   }
   const actorMembership = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
-  const { data: workspaceSettings, error: workspaceSettingsError } = await supabaseAdmin
-    .from("workspaces")
-    .select("require_post_approval")
-    .eq("id", workspaceId)
-    .single();
-  if (workspaceSettingsError) throw dbError("workspaces.post approval setting", workspaceSettingsError);
-  const approvalStatus = workspaceSettings?.require_post_approval
-    && actorMembership.role === "Editor"
-    && data.scheduleMode !== "save_in_folder"
+  // Editor approval is automatic for every publishable post; only drafts in the
+  // private folder remain outside the approval queue until they are scheduled.
+  const approvalStatus =
+    actorMembership.role === "Editor" && data.scheduleMode !== "save_in_folder"
       ? "pending"
       : "not_required";
   const external = Array.isArray(data.externalNetworks) ? data.externalNetworks : [];
