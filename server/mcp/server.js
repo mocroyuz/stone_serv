@@ -98,7 +98,27 @@ function createMcp(userId, token) {
   const db = supabaseForToken(token);
   const server = new McpServer({ name: "Stone", version: "1.1.0" });
 
+  async function hasWorkspaceAccess(workspaceId) {
+    const { data: membership, error: membershipError } = await db
+      .from("workspace_members")
+      .select("workspace_id")
+      .eq("workspace_id", workspaceId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (!membershipError && membership) return true;
+    const { data: owned, error: ownerError } = await db
+      .from("workspaces")
+      .select("id")
+      .eq("id", workspaceId)
+      .eq("owner_id", userId)
+      .maybeSingle();
+    return !ownerError && Boolean(owned);
+  }
+
   async function stoneApi(workspaceId, path, options = {}) {
+    if (!(await hasWorkspaceAccess(workspaceId))) {
+      return { error: "You do not have access to that Stone workspace.", status: 403, code: "WORKSPACE_FORBIDDEN" };
+    }
     const headers = {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
@@ -173,6 +193,7 @@ function createMcp(userId, token) {
       limit: z.number().int().min(1).max(100).default(25),
     },
   }, async ({ workspace_id, status, limit }) => {
+    if (!(await hasWorkspaceAccess(workspace_id))) return toolError("You do not have access to that Stone workspace.");
     let query = db
       .from("scheduled_posts")
       .select("*")
@@ -194,6 +215,7 @@ function createMcp(userId, token) {
       workspace_id: z.string().uuid().describe("ID returned by stone_list_workspaces"),
     },
   }, async ({ workspace_id }) => {
+    if (!(await hasWorkspaceAccess(workspace_id))) return toolError("You do not have access to that Stone workspace.");
     // Use Stone's authenticated workspace endpoint. It checks membership and
     // returns only public profile metadata, including providers stored in
     // social_accounts, without exposing encrypted OAuth credentials.
@@ -370,6 +392,7 @@ function createMcp(userId, token) {
     description: "List member IDs and roles for one workspace. Does not expose private profile or contact details.",
     inputSchema: { workspace_id: z.string().uuid() },
   }, async ({ workspace_id }) => {
+    if (!(await hasWorkspaceAccess(workspace_id))) return toolError("You do not have access to that Stone workspace.");
     const { data, error } = await db.from("workspace_members").select("user_id,role,created_at")
       .eq("workspace_id", workspace_id).order("created_at", { ascending: true }).limit(200);
     if (error) return toolError("Stone could not retrieve workspace members. Verify workspace access and try again.");
@@ -430,6 +453,7 @@ function createMcp(userId, token) {
     description: "Summarize post statuses and upcoming scheduled work in one workspace. This is a publishing overview, not engagement analytics.",
     inputSchema: { workspace_id: z.string().uuid() },
   }, async ({ workspace_id }) => {
+    if (!(await hasWorkspaceAccess(workspace_id))) return toolError("You do not have access to that Stone workspace.");
     const { data, error } = await db.from("scheduled_posts")
       .select("id,network,title,status,scheduled_at,approval_status")
       .eq("workspace_id", workspace_id).order("created_at", { ascending: false }).limit(200);
