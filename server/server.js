@@ -8909,11 +8909,37 @@ route("GET", "/api/user/export", async ({ res, user, token }) => {
 // ============================================================
 // ROUTES — MCP OAUTH CONSENT (Supabase OAuth 2.1)
 // ============================================================
-function createUserOAuthClient(token) {
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: serverAuthOptions,
-    global: { headers: { Authorization: `Bearer ${token}` } },
-  });
+// The Supabase SDK consent helpers call _useSession() and read a session
+// from the SDK's own storage. This backend receives the authenticated user's
+// JWT per request and deliberately does not persist a second SDK session, so
+// call the same Supabase Auth endpoints directly with that JWT instead.
+async function requestUserOAuthAuthorization(token, authorizationId, decision = null) {
+  const baseUrl = SUPABASE_URL.replace(/\\/$/, "");
+  const suffix = decision ? "/consent" : "";
+  const response = await fetch(
+    `${baseUrl}/auth/v1/oauth/authorizations/${encodeURIComponent(authorizationId)}${suffix}`,
+    {
+      method: decision ? "POST" : "GET",
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+        ...(decision ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(decision ? { body: JSON.stringify({ action: decision }) } : {}),
+    }
+  );
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const errorCode = data?.code || data?.error_code || null;
+    const errorMessage = data?.msg || data?.message || data?.error || "Supabase Auth rejected the OAuth request.";
+    console.warn("[Stone] MCP OAuth authorization request failed:", {
+      status: response.status,
+      code: errorCode,
+      message: String(errorMessage).slice(0, 240),
+    });
+    return { data: null, error: { status: response.status, code: errorCode, message: errorMessage } };
+  }
+  return { data, error: null };
 }
 
 route("GET", "/api/mcp/oauth/authorization-details", async ({ url, res, token }) => {
@@ -8921,8 +8947,7 @@ route("GET", "/api/mcp/oauth/authorization-details", async ({ url, res, token })
   if (!authorizationId || authorizationId.length > 512) {
     throw new HttpError(400, "Missing or invalid authorization_id", "OAUTH_AUTHORIZATION_ID_INVALID");
   }
-  const client = createUserOAuthClient(token);
-  const { data, error } = await client.auth.oauth.getAuthorizationDetails(authorizationId);
+  const { data, error } = await requestUserOAuthAuthorization(token, authorizationId);
   if (error || !data) {
     throw new HttpError(400, "This authorization request is invalid or has expired. Please reconnect from your AI application.", "OAUTH_AUTHORIZATION_INVALID");
   }
@@ -8936,14 +8961,11 @@ route("POST", "/api/mcp/oauth/decision", async ({ req, res, token }) => {
   if (!authorizationId || authorizationId.length > 512 || !["approve", "deny"].includes(decision)) {
     throw new HttpError(400, "Invalid OAuth authorization decision", "OAUTH_DECISION_INVALID");
   }
-  const client = createUserOAuthClient(token);
-  const result = decision === "approve"
-    ? await client.auth.oauth.approveAuthorization(authorizationId)
-    : await client.auth.oauth.denyAuthorization(authorizationId);
-  if (result.error || !result.data?.redirect_url) {
+  const { data, error } = await requestUserOAuthAuthorization(token, authorizationId, decision);
+  if (error || !data?.redirect_url) {
     throw new HttpError(400, "Stone could not complete this authorization. Please retry from your AI application.", "OAUTH_DECISION_FAILED");
   }
-  sendJson(res, 200, { success: true, redirect_url: result.data.redirect_url });
+  sendJson(res, 200, { success: true, redirect_url: data.redirect_url });
 }, { auth: true });
 
 // ============================================================
