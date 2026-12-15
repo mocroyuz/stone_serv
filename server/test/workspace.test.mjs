@@ -177,11 +177,23 @@ test("only Owner and Admin can connect or disconnect team channels", async () =>
   assert.equal((await call("Admin", "DELETE", "/api/facebook/disconnect")).status, 200);
 });
 
-test("approval setting stops an Editor from publishing directly, not an Admin", async () => {
-  db.workspaces[0].require_post_approval = true;
+test("Editor publishing always requires approval even if the legacy flag is false", async () => {
+  db.workspaces[0].require_post_approval = false;
   for (const pathname of ["/api/tiktok/publish", "/api/youtube/publish"]) {
     assert.equal((await call("Editor", "POST", pathname, {})).code, "WORKSPACE_APPROVAL_REQUIRED");
     assert.notEqual((await call("Admin", "POST", pathname, {})).status, 403);
+  }
+});
+
+test("workspace post approval cannot be enabled or disabled through the API", async () => {
+  db.workspaces[0].require_post_approval = true;
+  for (const enabled of [false, true]) {
+    const result = await call("Owner", "PATCH", "/api/workspaces/settings", {
+      workspace_id: WS,
+      require_post_approval: enabled,
+    });
+    assert.deepEqual([result.status, result.code], [409, "WORKSPACE_APPROVAL_FIXED"]);
+    assert.equal(db.workspaces[0].require_post_approval, true);
   }
 });
 
