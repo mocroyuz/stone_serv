@@ -46,8 +46,14 @@ before(async () => {
       return req.headers.authorization === "Bearer good" ? send(200, { id: USER }) : send(401, { msg: "invalid" });
     }
     if (url.pathname.startsWith("/api/")) {
-      apiCalls.push({ path: url.pathname, workspace: req.headers["x-stone-workspace-id"] });
-      if (url.pathname === "/api/workspaces/channels") return send(200, { channels: [{ key: "x", handle: "stone", avatarUrl: null }] });
+      apiCalls.push({ path: url.pathname, workspace: req.headers["x-stone-workspace-id"], method: req.method });
+      if (url.pathname === "/api/workspaces/channels") {
+        return send(200, { success: true, workspace_id: url.searchParams.get("workspace_id"), channels: [{ platform: "x", account_name: "stone" }] });
+      }
+      if (url.pathname === "/api/posts" && req.method === "POST") return send(200, { success: true, posts: [{ id: "created-post" }] });
+      if (url.pathname === "/api/posts" && req.method === "PATCH") return send(200, { success: true, post: { id: "edited-post" } });
+      if (url.pathname === "/api/posts/schedule" && req.method === "PUT") return send(200, { success: true, post: { id: "scheduled-post" } });
+      if (url.pathname === "/api/posts/collaboration" && req.method === "PATCH") return send(200, { success: true, post: { id: "collaboration-post" } });
       return send(403, { error: "Two-factor verification required." });
     }
     const rows = (db[url.pathname.replace("/rest/v1/", "")] || []).filter((row) =>
@@ -95,7 +101,7 @@ test("refuses requests without a valid token and points to the metadata", async 
     assert.equal(res.status, 401);
     assert.match(res.headers.get("www-authenticate"), /oauth-protected-resource\/mcp/);
   }
-  const metadata = await (await fetch(`${base}/.well-known/oauth-protected-resource/mcp`)).json();
+  const metadata = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
   assert.equal(metadata.resource, `${base}/mcp`);
 });
 
@@ -105,7 +111,7 @@ test("lists workspaces with the user's role", async () => {
 });
 
 test("lists posts of one workspace, including teammates', without secrets", async () => {
-  const personal = await call("stone_list_posts");
+  const personal = await call("stone_list_posts", { workspace_id: PERSONAL });
   assert.deepEqual(personal.structuredContent.posts.map((p) => p.id), ["a"]);
   const team = await call("stone_list_posts", { workspace_id: TEAM });
   assert.deepEqual(team.structuredContent.posts.map((p) => p.id), ["b"]);
@@ -118,6 +124,40 @@ test("rejects a workspace the user does not belong to", async () => {
     assert.equal((await call(name, { workspace_id: OTHER })).isError, true);
   }
   assert.equal(apiCalls.length, before);
+});
+
+test("registers the workspace publishing and collaboration toolset", async () => {
+  const client = new Client({ name: "test", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: "Bearer good" } } }));
+  try {
+    const { tools } = await client.listTools();
+    const names = new Set(tools.map((tool) => tool.name));
+    for (const name of [
+      "stone_get_calendar", "stone_create_post", "stone_edit_post", "stone_reschedule_post",
+      "stone_delete_post", "stone_get_post_collaboration", "stone_request_post_approval",
+      "stone_approve_post", "stone_request_post_changes", "stone_assign_post",
+      "stone_add_post_comment", "stone_list_workspace_members", "stone_list_groups",
+      "stone_create_idea", "stone_edit_idea", "stone_delete_idea",
+      "stone_get_unread_post_badges", "stone_mark_post_badges_read", "stone_workspace_summary",
+    ]) assert.ok(names.has(name), `missing MCP tool: ${name}`);
+    assert.equal(names.has("stone_publish_post"), false, "immediate publishing is intentionally not exposed");
+  } finally {
+    await client.close();
+  }
+});
+
+test("creates drafts through Stone's authenticated workspace API", async () => {
+  const result = await call("stone_create_post", {
+    workspace_id: TEAM,
+    title: "Test draft",
+    networks: ["x"],
+    contents: { x: "Hello from MCP" },
+    schedule_mode: "draft",
+  });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.posts, [{ id: "created-post" }]);
+  assert.equal(apiCalls.at(-1).path, "/api/posts");
+  assert.equal(apiCalls.at(-1).workspace, TEAM);
 });
 
 test("reads channels through the Stone API and relays its refusals", async () => {
