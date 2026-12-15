@@ -6,7 +6,7 @@ export const WORKSPACE_PERMISSIONS = {
   manageChannels: ["Owner", "Admin"],
   // Agir avec les comptes de l'équipe (fichiers, designs, réponses).
   useChannels: ["Owner", "Admin", "Editor"],
-  // Mettre en ligne immédiatement, sans passer par la file de validation.
+  // Créer et gérer les publications. Les Editors passent toujours par la validation.
   publish: ["Owner", "Admin", "Editor"],
 };
 
