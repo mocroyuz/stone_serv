@@ -7844,10 +7844,12 @@ async function createPost({ req, res, user }) {
   if (approvalStatus === "pending") {
     const { data: teamMembers, error: memberError } = await supabaseAdmin
       .from("workspace_members")
-      .select("user_id")
+      .select("user_id,role")
       .eq("workspace_id", workspaceId);
     if (memberError) throw dbError("workspace_members.approvers", memberError);
-    const recipients = (teamMembers || []).map((member) => member.user_id);
+    const recipients = (teamMembers || [])
+      .filter((member) => APPROVER_ROLES.includes(member.role))
+      .map((member) => member.user_id);
     for (const post of inserted || []) {
       await writeWorkspaceActivity(workspaceId, userId, "post_approval_requested", "post", post.id, {
         approval_status: "pending",
@@ -7861,7 +7863,7 @@ async function createPost({ req, res, user }) {
         type: "post_approval_requested",
         entityType: "post",
         entityId: post.id,
-        message: "A post is waiting for approval from the whole team.",
+        message: "A post is waiting for approval from an Owner or Admin.",
         recipientIds: recipients,
       });
     }
@@ -7933,7 +7935,7 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
       .eq("action", "post_approval_vote")
       .order("created_at", { ascending: true }),
     supabaseAdmin.from("workspace_members")
-      .select("user_id")
+      .select("user_id,role")
       .eq("workspace_id", workspaceId),
   ]);
   if (commentsResult.error) throw dbError("workspace_post_comments.list", commentsResult.error);
@@ -7941,7 +7943,10 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
   if (votesResult.error) throw dbError("workspace_activity.approvals list", votesResult.error);
   if (membersResult.error) throw dbError("workspace_members.approvers", membersResult.error);
 
-  const memberIds = new Set((membersResult.data || []).map((member) => member.user_id).filter(Boolean));
+  const approverIds = new Set((membersResult.data || [])
+    .filter((member) => APPROVER_ROLES.includes(member.role))
+    .map((member) => member.user_id)
+    .filter(Boolean));
   const requestAt = post.approval_requested_at || null;
   const requestAtMs = requestAt ? new Date(requestAt).getTime() : Number.NaN;
   const voteByMember = new Map();
@@ -7951,7 +7956,7 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
       : Number.NaN;
     if (
       vote.actor_id
-      && memberIds.has(vote.actor_id)
+      && approverIds.has(vote.actor_id)
       && Number.isFinite(requestAtMs)
       && voteRequestAtMs === requestAtMs
       && !voteByMember.has(vote.actor_id)
@@ -7977,8 +7982,8 @@ route("GET", "/api/posts/collaboration", async ({ res, url, user }) => {
       created_by_name: profile(post.created_by || post.user_id).name,
       created_by_avatar_url: profile(post.created_by || post.user_id).avatar_url,
       approval_status: post.approval_status || "not_required",
-      approval_count: voteByMember.size,
-      approval_total: memberIds.size,
+      approval_count: voteByMember.size > 0 ? 1 : 0,
+      approval_total: approverIds.size > 0 ? 1 : 0,
       has_approved: voteByMember.has(user.id),
       approvals: [...voteByMember.entries()].map(([userId, vote]) => ({
         user_id: userId,
@@ -8020,12 +8025,15 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
 
   // Chaque membre actif dispose d'une seule validation par demande.
   if (action === "approve") {
+    if (!APPROVER_ROLES.includes(actor.role)) {
+      throw new HttpError(403, "Only an Owner or Admin can approve this post.", "WORKSPACE_APPROVAL_FORBIDDEN");
+    }
     if (post.approval_status !== "pending" || !post.approval_requested_at) {
       throw new HttpError(409, "This post is not waiting for approval.", "POST_APPROVAL_NOT_PENDING");
     }
     const [membersResult, votesResult] = await Promise.all([
       supabaseAdmin.from("workspace_members")
-        .select("user_id")
+        .select("user_id,role")
         .eq("workspace_id", workspaceId),
       supabaseAdmin.from("workspace_activity")
         .select("actor_id,metadata,created_at")
@@ -8037,9 +8045,12 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
     if (membersResult.error) throw dbError("workspace_members.approvers", membersResult.error);
     if (votesResult.error) throw dbError("workspace_activity.approvals list", votesResult.error);
 
-    const memberIds = [...new Set((membersResult.data || []).map((member) => member.user_id).filter(Boolean))];
-    if (!memberIds.includes(user.id)) {
-      throw new HttpError(403, "Only current workspace members can approve this post.", "WORKSPACE_APPROVAL_FORBIDDEN");
+    const approverIds = [...new Set((membersResult.data || [])
+      .filter((member) => APPROVER_ROLES.includes(member.role))
+      .map((member) => member.user_id)
+      .filter(Boolean))];
+    if (!approverIds.includes(user.id)) {
+      throw new HttpError(403, "Only an Owner or Admin can approve this post.", "WORKSPACE_APPROVAL_FORBIDDEN");
     }
 
     const votes = new Map();
@@ -8052,7 +8063,7 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
         : Number.NaN;
       if (
         vote.actor_id
-        && memberIds.includes(vote.actor_id)
+        && approverIds.includes(vote.actor_id)
         && Number.isFinite(requestAtMs)
         && voteRequestAtMs === requestAtMs
         && !votes.has(vote.actor_id)
@@ -8078,7 +8089,7 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
       votes.set(user.id, { actor_id: user.id, created_at: new Date().toISOString() });
     }
 
-    const allApproved = memberIds.length > 0 && memberIds.every((memberId) => votes.has(memberId));
+    const allApproved = approverIds.length > 0 && votes.has(user.id);
     let updatedPost = {
       id: post.id,
       user_id: post.user_id,
@@ -8119,7 +8130,7 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
           type: "post_approved",
           entityType: "post",
           entityId: postId,
-          message: "Your post has been approved by the whole team.",
+          message: "Your post has been approved by an Owner or Admin.",
           recipientIds: [post.created_by || post.user_id, post.assigned_to],
         });
       } else {
@@ -8138,8 +8149,8 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
       success: true,
       post: {
         ...updatedPost,
-        approval_count: votes.size,
-        approval_total: memberIds.length,
+        approval_count: allApproved ? 1 : 0,
+        approval_total: approverIds.length > 0 ? 1 : 0,
         has_approved: votes.has(user.id),
       },
     });
@@ -8180,9 +8191,11 @@ route("PATCH", "/api/posts/collaboration", async ({ req, res, user }) => {
     notificationType = "post_approval_requested";
     notificationMessage = "A post is waiting for your approval.";
     const { data: approvers, error: approverError } = await supabaseAdmin
-      .from("workspace_members").select("user_id").eq("workspace_id", workspaceId);
+      .from("workspace_members").select("user_id,role").eq("workspace_id", workspaceId);
     if (approverError) throw dbError("workspace_members.approvers", approverError);
-    recipients = (approvers || []).map((member) => member.user_id);
+    recipients = (approvers || [])
+      .filter((member) => APPROVER_ROLES.includes(member.role))
+      .map((member) => member.user_id);
   } else if (action === "request_changes") {
     if (!["Owner", "Admin"].includes(actor.role)) {
       throw new HttpError(403, "Only an Owner or Admin can request changes.", "WORKSPACE_APPROVAL_FORBIDDEN");
