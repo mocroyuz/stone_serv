@@ -8304,7 +8304,7 @@ route("POST", "/api/posts/comments", async ({ req, res, user }) => {
 
 route("PATCH", "/api/posts", async ({ req, res, user }) => {
   const workspaceId = user.workspace_id || await personalWorkspaceId(user.id);
-  await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
+  const actor = await requireWorkspaceRole(workspaceId, user.id, ["Owner", "Admin", "Editor"]);
   const body = await getJsonBody(req);
   const postId = String(body.id || "").trim();
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(postId)) {
@@ -8328,7 +8328,7 @@ route("PATCH", "/api/posts", async ({ req, res, user }) => {
 
   const { data: current, error: lookupError } = await supabaseAdmin
     .from("scheduled_posts")
-    .select("id,status,network,title")
+    .select("id,status,network,title,approval_status")
     .eq("id", postId)
     .eq("workspace_id", workspaceId)
     .maybeSingle();
@@ -8338,14 +8338,29 @@ route("PATCH", "/api/posts", async ({ req, res, user }) => {
     throw new HttpError(409, "Published or currently publishing posts cannot be edited.", "POST_NOT_EDITABLE");
   }
 
-  patch.updated_at = new Date().toISOString();
+  const editedAt = new Date().toISOString();
+  const { data: workspaceSettings, error: settingsError } = await supabaseAdmin
+    .from("workspaces")
+    .select("require_post_approval")
+    .eq("id", workspaceId)
+    .maybeSingle();
+  if (settingsError) throw dbError("workspaces.post approval setting", settingsError);
+  const mustReapprove = workspaceSettings?.require_post_approval
+    && (actor.role === "Editor" || current.approval_status === "pending");
+  if (mustReapprove) {
+    patch.approval_status = "pending";
+    patch.approval_requested_at = editedAt;
+    patch.approved_by = null;
+    patch.approved_at = null;
+  }
+
   const { data: updated, error: updateError } = await supabaseAdmin
     .from("scheduled_posts")
     .update(patch)
     .eq("id", postId)
     .eq("workspace_id", workspaceId)
     .eq("status", current.status)
-    .select("id,workspace_id,network,title,content,status,scheduled_at,approval_status,updated_at")
+    .select("id,workspace_id,network,title,content,status,scheduled_at,approval_status,approval_requested_at")
     .maybeSingle();
   if (updateError) throw dbError("scheduled_posts.edit", updateError);
   if (!updated) throw new HttpError(409, "This post changed in the meantime. Refresh and try again.", "POST_CHANGED");
@@ -8353,8 +8368,22 @@ route("PATCH", "/api/posts", async ({ req, res, user }) => {
   await writeWorkspaceActivity(workspaceId, user.id, "post_edited", "post", postId, {
     network: current.network,
     title: updated.title || "",
-    changed_fields: Object.keys(patch).filter((key) => key !== "updated_at"),
+    changed_fields: Object.keys(patch),
   });
+  if (mustReapprove) {
+    const { data: members, error: membersError } = await supabaseAdmin
+      .from("workspace_members").select("user_id").eq("workspace_id", workspaceId);
+    if (membersError) throw dbError("workspace_members.post edit approval", membersError);
+    await writeWorkspaceNotifications({
+      workspaceId,
+      actorId: user.id,
+      type: "post_approval_requested",
+      entityType: "post",
+      entityId: postId,
+      message: "An edited post is waiting for team approval.",
+      recipientIds: (members || []).map((member) => member.user_id),
+    });
+  }
   sendJson(res, 200, { success: true, post: updated });
 }, { auth: true });
 
