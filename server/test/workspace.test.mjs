@@ -263,6 +263,35 @@ test("an Editor can move a scheduled post, a Viewer cannot", async () => {
   assert.equal(inbox.data.notifications[0].actor_name, "editor");
 });
 
+test("an Editor can edit an unpublished post, while a Viewer cannot", async () => {
+  const postId = id(702);
+  db.scheduled_posts = [{
+    id: postId, workspace_id: WS, user_id: USERS.Editor.id, created_by: USERS.Editor.id,
+    status: "draft", network: "x", title: "Before", content: "Old text", approval_status: "not_required",
+  }];
+  const payload = { id: postId, title: "After", content: "Updated text" };
+  assert.equal((await call("Viewer", "PATCH", "/api/posts", payload)).code, "WORKSPACE_ROLE_FORBIDDEN");
+  const edited = await call("Editor", "PATCH", "/api/posts", payload);
+  assert.equal(edited.status, 200);
+  assert.equal(db.scheduled_posts[0].title, "After");
+  assert.equal(db.scheduled_posts[0].content, "Updated text");
+});
+
+test("editing an approval-required post as an Editor resets the team approval", async () => {
+  const postId = id(703);
+  db.workspaces[0].require_post_approval = true;
+  db.scheduled_posts = [{
+    id: postId, workspace_id: WS, user_id: USERS.Editor.id, created_by: USERS.Editor.id,
+    status: "draft", network: "x", title: "Before", content: "Old text",
+    approval_status: "approved", approval_requested_at: "2026-01-01T00:00:00.000Z",
+  }];
+  const edited = await call("Editor", "PATCH", "/api/posts", { id: postId, content: "Changed after approval" });
+  assert.equal(edited.status, 200);
+  assert.equal(db.scheduled_posts[0].approval_status, "pending");
+  assert.notEqual(db.scheduled_posts[0].approval_requested_at, "2026-01-01T00:00:00.000Z");
+  assert.ok(db.workspace_notifications.some((item) => item.notification_type === "post_approval_requested"));
+});
+
 test("sent posts and platform-scheduled posts cannot be moved", async () => {
   const body = { id: POST, scheduledAt: later() };
   db.scheduled_posts = [post({ status: "published" })];
