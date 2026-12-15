@@ -55,7 +55,7 @@ function json(res, status, data, headers = {}) {
 
 function requestPath(req) {
   try {
-    return new URL(req.url || "/", MCP_BASE_URL).pathname.replace(/\\/+$/, "") || "/";
+    return new URL(req.url || "/", MCP_BASE_URL).pathname.replace(/\/+$/, "") || "/";
   } catch {
     return "/";
   }
@@ -67,7 +67,7 @@ function logMcp(event, details = {}) {
 
 function safeError(error) {
   return String(error?.message || error || "Unknown error")
-    .replace(/Bearer\\s+[^\\s]+/gi, "Bearer [redacted]")
+    .replace(/Bearer\s+[^\s]+/gi, "Bearer [redacted]")
     .slice(0, 240);
 }
 
