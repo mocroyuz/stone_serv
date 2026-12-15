@@ -8914,7 +8914,7 @@ route("GET", "/api/user/export", async ({ res, user, token }) => {
 // JWT per request and deliberately does not persist a second SDK session, so
 // call the same Supabase Auth endpoints directly with that JWT instead.
 async function requestUserOAuthAuthorization(token, authorizationId, decision = null) {
-  const baseUrl = SUPABASE_URL.replace(/\\/$/, "");
+  const baseUrl = SUPABASE_URL.endsWith("/") ? SUPABASE_URL.slice(0, -1) : SUPABASE_URL;
   const suffix = decision ? "/consent" : "";
   const response = await fetch(
     `${baseUrl}/auth/v1/oauth/authorizations/${encodeURIComponent(authorizationId)}${suffix}`,
