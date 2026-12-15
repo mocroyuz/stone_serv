@@ -99,7 +99,7 @@ test("refuses requests without a valid token and points to the metadata", async 
   for (const headers of [{}, { Authorization: "Bearer bad" }]) {
     const res = await fetch(`${base}/mcp`, { method: "POST", headers, body: "{}" });
     assert.equal(res.status, 401);
-    assert.match(res.headers.get("www-authenticate"), /oauth-protected-resource\/mcp/);
+    assert.match(res.headers.get("www-authenticate"), /\\.well-known\\/oauth-protected-resource/);
   }
   const metadata = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
   assert.equal(metadata.resource, `${base}/mcp`);
