@@ -53,6 +53,24 @@ function json(res, status, data, headers = {}) {
   res.end(JSON.stringify(data));
 }
 
+function requestPath(req) {
+  try {
+    return new URL(req.url || "/", MCP_BASE_URL).pathname.replace(/\\/+$/, "") || "/";
+  } catch {
+    return "/";
+  }
+}
+
+function logMcp(event, details = {}) {
+  console.info("[MCP]", event, JSON.stringify(details));
+}
+
+function safeError(error) {
+  return String(error?.message || error || "Unknown error")
+    .replace(/Bearer\\s+[^\\s]+/gi, "Bearer [redacted]")
+    .slice(0, 240);
+}
+
 function rateLimit(req, res) {
   const now = Date.now();
   const ip = req.socket.remoteAddress || "unknown";
@@ -71,11 +89,25 @@ function rateLimit(req, res) {
 
 async function authenticate(req) {
   const header = req.headers.authorization || "";
-  if (!header.startsWith("Bearer ") || header.length > 8192) return null;
+  if (!header.startsWith("Bearer ") || header.length > 8192) {
+    logMcp("authentication_rejected", { reason: "missing_or_invalid_bearer_header" });
+    return null;
+  }
   const token = header.slice(7).trim();
-  if (!token) return null;
+  if (!token) {
+    logMcp("authentication_rejected", { reason: "empty_bearer_token" });
+    return null;
+  }
   const { data, error } = await authClient.auth.getUser(token);
-  if (error || !data?.user?.id) return null;
+  if (error || !data?.user?.id) {
+    logMcp("authentication_rejected", {
+      reason: "supabase_token_validation_failed",
+      status: error?.status || null,
+      code: error?.code || null,
+    });
+    return null;
+  }
+  logMcp("authentication_succeeded", { userId: data.user.id });
   return { user: data.user, token };
 }
 
@@ -474,10 +506,12 @@ function createMcp(userId, token) {
 }
 
 const httpServer = http.createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
-    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.0" });
+  const pathname = requestPath(req);
+
+  if (req.method === "GET" && pathname === "/health") {
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.1" });
   }
-  if (req.method === "GET" && req.url === "/.well-known/oauth-protected-resource") {
+  if (req.method === "GET" && pathname === "/.well-known/oauth-protected-resource") {
     return json(res, 200, {
       resource: `${MCP_BASE_URL}/mcp`,
       authorization_servers: [AUTH_ISSUER],
@@ -487,10 +521,20 @@ const httpServer = http.createServer(async (req, res) => {
       authorization_server_metadata: AUTHORIZATION_SERVER_METADATA_URL,
     });
   }
-  if (req.method !== "POST" || req.url !== "/mcp") {
+  if (pathname !== "/mcp") {
     return json(res, 404, { error: "Not found" });
   }
+  if (req.method !== "POST") {
+    return json(res, 405, { error: "Method not allowed" }, { allow: "POST" });
+  }
   if (rateLimit(req, res)) return;
+
+  logMcp("request_received", {
+    method: req.method,
+    path: pathname,
+    hasAuthorization: Boolean(req.headers.authorization),
+    contentType: req.headers["content-type"] || null,
+  });
 
   const auth = await authenticate(req);
   if (!auth) {
@@ -511,14 +555,34 @@ const httpServer = http.createServer(async (req, res) => {
   });
   req.on("end", async () => {
     if (tooLarge || res.writableEnded) return;
+    let parsed;
     try {
-      const parsed = JSON.parse(body || "{}");
+      parsed = JSON.parse(body || "{}");
+    } catch {
+      logMcp("invalid_json_body", { path: pathname });
+      return json(res, 400, { error: "Invalid JSON request body." });
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      logMcp("invalid_json_rpc_body", { path: pathname });
+      return json(res, 400, { error: "A JSON-RPC request object is required." });
+    }
+
+    logMcp("json_rpc_received", {
+      method: typeof parsed.method === "string" ? parsed.method : "unknown",
+      hasId: Object.prototype.hasOwnProperty.call(parsed, "id"),
+    });
+
+    try {
       const server = createMcp(auth.user.id, auth.token);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      transport.onerror = (error) => {
+        logMcp("transport_error", { message: safeError(error) });
+      };
       await server.connect(transport);
       await transport.handleRequest(req, res, parsed);
+      logMcp("request_handled", { status: res.statusCode });
     } catch (error) {
-      console.error("MCP request failed:", error?.message || error);
+      logMcp("request_failed", { message: safeError(error) });
       if (!res.headersSent) json(res, 500, { error: "MCP request failed" });
     }
   });
