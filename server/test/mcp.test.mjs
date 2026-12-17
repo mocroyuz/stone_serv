@@ -193,3 +193,19 @@ test("reads channels through the Stone API and relays its refusals", async () =>
   assert.equal(ideas.isError, true);
   assert.match(ideas.content[0].text, /Two-factor/);
 });
+
+
+test("allows MCP discovery before OAuth and keeps tool execution protected", async () => {
+  const client = new Client({ name: "test-discovery", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
+  try {
+    const { tools } = await client.listTools();
+    assert.ok(tools.some((tool) => tool.name === "stone_list_workspaces"));
+    await assert.rejects(() => client.callTool({
+      name: "stone_list_workspaces",
+      arguments: {},
+    }));
+  } finally {
+    await client.close();
+  }
+});
