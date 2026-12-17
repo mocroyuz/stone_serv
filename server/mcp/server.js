@@ -134,8 +134,23 @@ function toolError(message) {
 }
 
 function createMcp(userId, token) {
-  const db = supabaseForToken(token);
+  const db = userId && token ? supabaseForToken(token) : authClient;
   const server = new McpServer({ name: "Stone", version: "1.2.0" });
+
+  // ChatGPT must be able to initialize the MCP connection and discover tool
+  // schemas before it has completed OAuth. Actual tool execution remains
+  // protected: unauthenticated callers receive an explicit auth error.
+  const registerTool = server.registerTool.bind(server);
+  server.registerTool = (name, config, handler) => registerTool(
+    name,
+    config,
+    async (...args) => {
+      if (!userId || !token) {
+        return toolError("Connect your Stone account before using this action.");
+      }
+      return handler(...args);
+    }
+  );
 
   async function hasWorkspaceAccess(workspaceId) {
     const { data: membership, error: membershipError } = await db
@@ -569,13 +584,6 @@ const httpServer = http.createServer(async (req, res) => {
     contentType: req.headers["content-type"] || null,
   });
 
-  const auth = await authenticate(req);
-  if (!auth) {
-    return json(res, 401, { error: "Bearer token required or invalid" }, {
-      "www-authenticate": `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
-    });
-  }
-
   let body = "";
   let tooLarge = false;
   req.on("data", (chunk) => {
@@ -600,13 +608,28 @@ const httpServer = http.createServer(async (req, res) => {
       return json(res, 400, { error: "A JSON-RPC request object is required." });
     }
 
+    const method = typeof parsed.method === "string" ? parsed.method : "";
     logMcp("json_rpc_received", {
-      method: typeof parsed.method === "string" ? parsed.method : "unknown",
+      method: method || "unknown",
       hasId: Object.prototype.hasOwnProperty.call(parsed, "id"),
     });
 
+    // MCP discovery methods are public so ChatGPT can obtain the tool schemas
+    // before OAuth is completed. All actual tool calls still require a valid
+    // Supabase access token.
+    const discoveryMethods = new Set(["initialize", "tools/list", "ping", "notifications/initialized"]);
+    let auth = null;
+    if (!discoveryMethods.has(method)) {
+      auth = await authenticate(req);
+      if (!auth) {
+        return json(res, 401, { error: "Bearer token required or invalid" }, {
+          "www-authenticate": `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
+        });
+      }
+    }
+
     try {
-      const server = createMcp(auth.user.id, auth.token);
+      const server = createMcp(auth?.user?.id || null, auth?.token || null);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       transport.onerror = (error) => {
         logMcp("transport_error", { message: safeError(error) });
