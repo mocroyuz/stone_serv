@@ -10,8 +10,8 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const MCP_BASE_URL = (process.env.MCP_BASE_URL || "https://stone-mcp.onrender.com").replace(/\/$/, "");
 const STONE_API_URL = (process.env.STONE_API_URL || "https://stone-serv.onrender.com").replace(/\/$/, "");
 const AUTH_ISSUER = `${SUPABASE_URL?.replace(/\/$/, "")}/auth/v1`;
-const AUTHORIZATION_SERVER_METADATA_URL = `${SUPABASE_URL?.replace(/\/$/, "")}/.well-known/oauth-authorization-server/auth/v1`;
-// RFC 9728 path-aware discovery: the metadata URL includes the protected resource path.\nconst RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource/mcp`;\nconst LEGACY_RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
+// RFC 9728 path-aware discovery: the metadata URL includes the protected resource path.
+const RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource/mcp`;
 const MAX_BODY_BYTES = 1_000_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 120;
@@ -517,19 +517,46 @@ const httpServer = http.createServer(async (req, res) => {
   if (req.method === "GET" && pathname === "/health") {
     return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.1" });
   }
-  if (req.method === "GET" && pathname === "/.well-known/oauth-protected-resource") {
+  const isResourceMetadataPath = pathname === "/.well-known/oauth-protected-resource/mcp"
+    || pathname === "/.well-known/oauth-protected-resource";
+  if (isResourceMetadataPath && req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "authorization, content-type, mcp-protocol-version",
+      "access-control-max-age": "86400",
+      "vary": "Origin",
+    });
+    return res.end();
+  }
+  if (isResourceMetadataPath && req.method === "GET") {
     return json(res, 200, {
       resource: `${MCP_BASE_URL}/mcp`,
       authorization_servers: [AUTH_ISSUER],
       scopes_supported: ["openid", "email", "profile"],
       bearer_methods_supported: ["header"],
       resource_documentation: "https://stone-prod.vercel.app",
-      authorization_server_metadata: AUTHORIZATION_SERVER_METADATA_URL,
+    }, {
+      "access-control-allow-origin": "*",
+      "vary": "Origin",
     });
+  }
+  if (pathname === "/mcp" && req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "POST, OPTIONS",
+      "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version",
+      "access-control-max-age": "86400",
+      "vary": "Origin",
+    });
+    return res.end();
   }
   if (pathname !== "/mcp") {
     return json(res, 404, { error: "Not found" });
   }
+  // Allow browser-based MCP clients to read the response after preflight.
+  res.setHeader("access-control-allow-origin", "*");
+  res.setHeader("vary", "Origin");
   if (req.method !== "POST") {
     return json(res, 405, { error: "Method not allowed" }, { allow: "POST" });
   }
