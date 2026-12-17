@@ -11,7 +11,7 @@ const MCP_BASE_URL = (process.env.MCP_BASE_URL || "https://stone-mcp.onrender.co
 const STONE_API_URL = (process.env.STONE_API_URL || "https://stone-serv.onrender.com").replace(/\/$/, "");
 const AUTH_ISSUER = `${SUPABASE_URL?.replace(/\/$/, "")}/auth/v1`;
 const AUTHORIZATION_SERVER_METADATA_URL = `${SUPABASE_URL?.replace(/\/$/, "")}/.well-known/oauth-authorization-server/auth/v1`;
-const RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
+// RFC 9728 path-aware discovery: the metadata URL includes the protected resource path.\nconst RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource/mcp`;\nconst LEGACY_RESOURCE_METADATA_URL = `${MCP_BASE_URL}/.well-known/oauth-protected-resource`;
 const MAX_BODY_BYTES = 1_000_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 120;
