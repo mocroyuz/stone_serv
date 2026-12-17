@@ -16,6 +16,8 @@ const MAX_BODY_BYTES = 1_000_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 120;
 const requestCounts = new Map();
+const OAUTH_SCOPES = ["openid", "email", "profile"];
+const TOOL_SECURITY_SCHEMES = [{ type: "oauth2", scopes: OAUTH_SCOPES }];
 
 if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
   throw new Error("MCP requires SUPABASE_URL and SUPABASE_ANON_KEY");
@@ -143,7 +145,8 @@ function createMcp(userId, token) {
   const registerTool = server.registerTool.bind(server);
   server.registerTool = (name, config, handler) => registerTool(
     name,
-    config,
+    // ChatGPT reads each tool's auth policy from its descriptor to offer OAuth.
+    { ...config, _meta: { ...config._meta, securitySchemes: TOOL_SECURITY_SCHEMES } },
     async (...args) => {
       if (!userId || !token) {
         return toolError("Connect your Stone account before using this action.");
@@ -530,7 +533,7 @@ const httpServer = http.createServer(async (req, res) => {
   const pathname = requestPath(req);
 
   if (req.method === "GET" && pathname === "/health") {
-    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.1" });
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.2" });
   }
   const isResourceMetadataPath = pathname === "/.well-known/oauth-protected-resource/mcp"
     || pathname === "/.well-known/oauth-protected-resource";
@@ -548,7 +551,7 @@ const httpServer = http.createServer(async (req, res) => {
     return json(res, 200, {
       resource: `${MCP_BASE_URL}/mcp`,
       authorization_servers: [AUTH_ISSUER],
-      scopes_supported: ["openid", "email", "profile"],
+      scopes_supported: OAUTH_SCOPES,
       bearer_methods_supported: ["header"],
       resource_documentation: "https://stone-prod.vercel.app",
     }, {
@@ -617,7 +620,7 @@ const httpServer = http.createServer(async (req, res) => {
     // MCP discovery methods are public so ChatGPT can obtain the tool schemas
     // before OAuth is completed. All actual tool calls still require a valid
     // Supabase access token.
-    const discoveryMethods = new Set(["initialize", "tools/list", "ping", "notifications/initialized"]);
+    const discoveryMethods = new Set(["initialize", "server/discover", "tools/list", "ping", "notifications/initialized"]);
     let auth = null;
     if (!discoveryMethods.has(method)) {
       auth = await authenticate(req);

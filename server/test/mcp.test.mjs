@@ -201,6 +201,16 @@ test("allows MCP discovery before OAuth and keeps tool execution protected", asy
   try {
     const { tools } = await client.listTools();
     assert.ok(tools.some((tool) => tool.name === "stone_list_workspaces"));
+    for (const tool of tools) {
+      assert.deepEqual(tool._meta?.securitySchemes, [{ type: "oauth2", scopes: ["openid", "email", "profile"] }], tool.name);
+    }
+    // Newer clients probe with server/discover: it must not be answered with 401.
+    const probe = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" }),
+    });
+    assert.notEqual(probe.status, 401);
     await assert.rejects(() => client.callTool({
       name: "stone_list_workspaces",
       arguments: {},
