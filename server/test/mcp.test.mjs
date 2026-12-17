@@ -105,6 +105,31 @@ test("refuses requests without a valid token and points to the metadata", async 
   assert.equal(metadata.resource, `${base}/mcp`);
 });
 
+test("publishes path-aware RFC 9728 metadata and supports browser preflight", async () => {
+  const metadataUrl = `${base}/.well-known/oauth-protected-resource/mcp`;
+  const response = await fetch(metadataUrl);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  const metadata = await response.json();
+  assert.equal(metadata.resource, `${base}/mcp`);
+  assert.equal(metadata.authorization_servers.length, 1);
+  assert.match(metadata.authorization_servers[0], /\/auth\/v1$/);
+  const preflight = await fetch(metadataUrl, { method: "OPTIONS" });
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("access-control-allow-methods"), /GET/);
+  const legacy = await fetch(`${base}/.well-known/oauth-protected-resource`);
+  assert.equal(legacy.status, 200);
+});
+
+test("MCP endpoint supports browser preflight and CORS on unauthorized responses", async () => {
+  const preflight = await fetch(`${base}/mcp`, { method: "OPTIONS" });
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("access-control-allow-methods"), /POST/);
+  const response = await fetch(`${base}/mcp`, { method: "POST", body: "{}" });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  assert.equal(response.headers.get("www-authenticate"), `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`);
+});
 test("lists workspaces with the user's role", async () => {
   const { structuredContent } = await call("stone_list_workspaces");
   assert.deepEqual(structuredContent.workspaces.map((w) => [w.name, w.role]), [["Perso", "Owner"], ["Team", "Editor"]]);
