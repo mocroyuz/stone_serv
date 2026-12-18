@@ -7,6 +7,10 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  Client as ModernClient,
+  StreamableHTTPClientTransport as ModernTransport,
+} from "@modelcontextprotocol/client";
 
 const MCP_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "mcp", "server.js");
 const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -194,6 +198,43 @@ test("reads channels through the Stone API and relays its refusals", async () =>
   assert.match(ideas.content[0].text, /Two-factor/);
 });
 
+
+test("supports the 2026-07-28 discovery flow and authenticated tool calls", async () => {
+  const client = new ModernClient(
+    { name: "stone-modern-test", version: "1.0.0" },
+    { versionNegotiation: { mode: "auto" } },
+  );
+  await client.connect(new ModernTransport(new URL(`${base}/mcp`), {
+    requestInit: { headers: { Authorization: "Bearer good" } },
+  }));
+  try {
+    assert.equal(client.getProtocolEra(), "modern");
+    const { tools } = await client.listTools();
+    assert.ok(tools.some((tool) => tool.name === "stone_list_workspaces"));
+    for (const tool of tools) {
+      assert.deepEqual(tool._meta?.securitySchemes, [{ type: "oauth2", scopes: ["openid", "email", "profile"] }], tool.name);
+    }
+    const result = await client.callTool({ name: "stone_list_workspaces", arguments: {} });
+    assert.deepEqual(result.structuredContent.workspaces.map((w) => [w.name, w.role]), [["Perso", "Owner"], ["Team", "Editor"]]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("supports modern public discovery but rejects unauthenticated tool execution", async () => {
+  const client = new ModernClient(
+    { name: "stone-modern-unauthenticated-test", version: "1.0.0" },
+    { versionNegotiation: { mode: "auto" } },
+  );
+  await client.connect(new ModernTransport(new URL(`${base}/mcp`)));
+  try {
+    const { tools } = await client.listTools();
+    assert.ok(tools.some((tool) => tool.name === "stone_list_workspaces"));
+    await assert.rejects(() => client.callTool({ name: "stone_list_workspaces", arguments: {} }));
+  } finally {
+    await client.close();
+  }
+});
 
 test("allows MCP discovery before OAuth and keeps tool execution protected", async () => {
   const client = new Client({ name: "test-discovery", version: "1.0.0" });
