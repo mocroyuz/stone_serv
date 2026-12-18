@@ -260,3 +260,13 @@ test("allows MCP discovery before OAuth and keeps tool execution protected", asy
     await client.close();
   }
 });
+
+test("accepts a lowercase bearer scheme, as echoed from Supabase's token_type", async () => {
+  const response = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "bearer good" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "stone_list_workspaces", arguments: {} } }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /Found 2 accessible workspace/);
+});

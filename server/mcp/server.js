@@ -97,15 +97,17 @@ function rateLimit(req, res) {
 
 async function authenticate(req) {
   const header = req.headers.authorization || "";
-  if (!header.startsWith("Bearer ") || header.length > 8192) {
-    logMcp("authentication_rejected", { reason: "missing_or_invalid_bearer_header" });
+  // The auth scheme is case-insensitive (RFC 9110). Supabase returns
+  // token_type "bearer" in lowercase and some clients echo it back as is.
+  const match = header.length <= 8192 ? /^bearer\s+(\S+)\s*$/i.exec(header) : null;
+  if (!match) {
+    logMcp("authentication_rejected", {
+      reason: "missing_or_invalid_bearer_header",
+      scheme: header ? header.split(" ", 1)[0].slice(0, 20) : null,
+    });
     return null;
   }
-  const token = header.slice(7).trim();
-  if (!token) {
-    logMcp("authentication_rejected", { reason: "empty_bearer_token" });
-    return null;
-  }
+  const token = match[1];
   const { data, error } = await authClient.auth.getUser(token);
   if (error || !data?.user?.id) {
     logMcp("authentication_rejected", {
