@@ -6,8 +6,9 @@
     "start": "node mcp/server.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.25.2",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@supabase/supabase-js": "^2.45.0",
-    "zod": "^3.25.76"
+    "zod": "^4.2.0"
   }
 }
