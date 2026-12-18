@@ -1,7 +1,7 @@
 import http from "node:http";
 import { createClient } from "@supabase/supabase-js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 
 const PORT = Number(process.env.PORT || process.env.MCP_PORT || 3001);
@@ -137,7 +137,7 @@ function toolError(message) {
 
 function createMcp(userId, token) {
   const db = userId && token ? supabaseForToken(token) : authClient;
-  const server = new McpServer({ name: "Stone", version: "1.2.0" });
+  const server = new McpServer({ name: "Stone", version: "2.0.0" });
 
   // ChatGPT must be able to initialize the MCP connection and discover tool
   // schemas before it has completed OAuth. Actual tool execution remains
@@ -529,11 +529,53 @@ function createMcp(userId, token) {
   return server;
 }
 
+// The v2 HTTP entry serves both the 2026-07-28 per-request protocol and
+// stateless 2025-era clients. Each request gets a fresh server instance;
+// validated Supabase identity is passed through the SDK's AuthInfo seam.
+function tokenExpiry(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) ? payload.exp : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const mcpHandler = createMcpHandler(({ authInfo }) => {
+  const userId = typeof authInfo?.extra?.userId === "string" ? authInfo.extra.userId : null;
+  const token = typeof authInfo?.token === "string" ? authInfo.token : null;
+  return createMcp(userId, token);
+}, {
+  legacy: "stateless",
+  responseMode: "auto",
+  onerror: (error) => logMcp("transport_error", { message: safeError(error) }),
+});
+
+// Preserve Stone's public CORS policy while using the official Node adapter,
+// which correctly forwards streamed responses and backpressure.
+const corsAwareHandler = {
+  fetch: async (request, options) => {
+    const response = await mcpHandler.fetch(request, options);
+    const headers = new Headers(response.headers);
+    headers.set("access-control-allow-origin", "*");
+    headers.set("access-control-expose-headers", "WWW-Authenticate, MCP-Protocol-Version, MCP-Session-Id, Retry-After");
+    headers.set("vary", "Origin");
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  },
+};
+const nodeMcpHandler = toNodeHandler(corsAwareHandler, {
+  onerror: (error) => logMcp("node_adapter_error", { message: safeError(error) }),
+});
+
 const httpServer = http.createServer(async (req, res) => {
   const pathname = requestPath(req);
 
   if (req.method === "GET" && pathname === "/health") {
-    return json(res, 200, { status: "ok", service: "stone-mcp", version: "1.2.2" });
+    return json(res, 200, { status: "ok", service: "stone-mcp", version: "2.0.0" });
   }
   const isResourceMetadataPath = pathname === "/.well-known/oauth-protected-resource/mcp"
     || pathname === "/.well-known/oauth-protected-resource";
@@ -541,7 +583,7 @@ const httpServer = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "authorization, content-type, mcp-protocol-version",
+      "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-session-id, last-event-id",
       "access-control-max-age": "86400",
       "vary": "Origin",
     });
@@ -563,7 +605,7 @@ const httpServer = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "POST, OPTIONS",
-      "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version",
+      "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-session-id, last-event-id",
       "access-control-max-age": "86400",
       "vary": "Origin",
     });
@@ -632,13 +674,16 @@ const httpServer = http.createServer(async (req, res) => {
     }
 
     try {
-      const server = createMcp(auth?.user?.id || null, auth?.token || null);
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      transport.onerror = (error) => {
-        logMcp("transport_error", { message: safeError(error) });
-      };
-      await server.connect(transport);
-      await transport.handleRequest(req, res, parsed);
+      if (auth) {
+        req.auth = {
+          token: auth.token,
+          clientId: "stone",
+          scopes: OAUTH_SCOPES,
+          ...(tokenExpiry(auth.token) ? { expiresAt: tokenExpiry(auth.token) } : {}),
+          extra: { userId: auth.user.id },
+        };
+      }
+      await nodeMcpHandler(req, res, parsed);
       logMcp("request_handled", { status: res.statusCode });
     } catch (error) {
       logMcp("request_failed", { message: safeError(error) });
