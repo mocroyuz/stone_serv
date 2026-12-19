@@ -12004,8 +12004,37 @@ async function saveSocialAccount(provider, userId, values) {
     metadata: values.metadata || {},
     updated_at: now,
   };
+  const { data: existingAccount, error: lookupError } = await supabaseAdmin
+    .from("social_accounts")
+    .select("id")
+    .eq("workspace_id", row.workspace_id)
+    .eq("provider", provider)
+    .maybeSingle();
+  if (lookupError) throw dbError("social_accounts lookup " + provider, lookupError);
+
   const { error } = await supabaseAdmin.from("social_accounts").upsert(row, { onConflict: "workspace_id,provider" });
   if (error) throw dbError("social_accounts upsert " + provider, error);
+
+  // Notify the other members only when a channel is newly connected, not on token refresh/reconnect.
+  if (!existingAccount && row.workspace_id) {
+    const { data: members, error: membersError } = await supabaseAdmin
+      .from("workspace_members")
+      .select("user_id")
+      .eq("workspace_id", row.workspace_id);
+    if (membersError) {
+      console.warn("[workspace.notifications] Could not list members for channel connection:", membersError.message);
+    } else {
+      await writeWorkspaceNotifications({
+        workspaceId: row.workspace_id,
+        actorId: userId,
+        type: "channel_added",
+        entityType: "channel",
+        entityId: null,
+        message: row.display_name || SOCIAL_PROVIDER_LABELS[provider] || provider,
+        recipientIds: (members || []).map((member) => member.user_id),
+      });
+    }
+  }
 }
 
 function normalizeMastodonInstance(value) {
