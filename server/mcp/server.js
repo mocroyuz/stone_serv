@@ -452,9 +452,12 @@ function createMcp(userId, token) {
     inputSchema: { workspace_id: z.string().uuid() },
   }, async ({ workspace_id }) => {
     if (!(await hasWorkspaceAccess(workspace_id))) return toolError("You do not have access to that Stone workspace.");
-    const { data, error } = await db.from("workspace_members").select("user_id,role,created_at")
-      .eq("workspace_id", workspace_id).order("created_at", { ascending: true }).limit(200);
-    if (error) return toolError("Stone could not retrieve workspace members. Verify workspace access and try again.");
+    const { data, error } = await db.from("workspace_members").select("user_id,role,joined_at")
+      .eq("workspace_id", workspace_id).order("joined_at", { ascending: true }).limit(200);
+    if (error) {
+      logMcp("workspace_members_query_failed", { code: error.code || null, message: safeError(error) });
+      return toolError("Stone could not retrieve workspace members. Verify workspace access and try again.");
+    }
     return { structuredContent: { workspace_id, members: sanitize(data || []) }, content: [{ type: "text", text: `Retrieved ${(data || []).length} workspace member(s).` }] };
   });
 
