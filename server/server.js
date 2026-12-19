@@ -5523,13 +5523,27 @@ route("GET", "/api/workspaces/notifications", async ({ res, url, user }) => {
     .order("created_at", { ascending: false })
     .limit(50);
   if (error) throw dbError("workspace_notifications.list", error);
-  const profiles = await getWorkspaceProfileMap((data || []).map((item) => item.actor_id));
+  const postIds = [...new Set((data || [])
+    .filter((item) => item.entity_type === "post" && item.entity_id)
+    .map((item) => item.entity_id))];
+  const [profiles, postsResult] = await Promise.all([
+    getWorkspaceProfileMap((data || []).map((item) => item.actor_id)),
+    postIds.length
+      ? supabaseAdmin.from("scheduled_posts")
+          .select("id,title")
+          .eq("workspace_id", workspaceId)
+          .in("id", postIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+  if (postsResult.error) throw dbError("workspace_notifications.post_titles", postsResult.error);
+  const postTitles = new Map((postsResult.data || []).map((post) => [post.id, post.title || null]));
   sendJson(res, 200, {
     success: true,
     notifications: (data || []).map((item) => ({
       ...item,
       actor_name: profiles.get(item.actor_id)?.name || "Stone",
       actor_avatar_url: profiles.get(item.actor_id)?.avatar_url || null,
+      entity_title: item.entity_type === "post" ? postTitles.get(item.entity_id) || null : null,
     })),
   }, { "Cache-Control": "no-store, private" });
 }, { auth: true });
@@ -8291,7 +8305,7 @@ route("POST", "/api/posts/comments", async ({ req, res, user }) => {
     type: "post_comment",
     entityType: "post",
     entityId: postId,
-    message: "A new comment was added to a post you are involved in.",
+    message: comment.content,
     recipientIds: involvedRecipients,
   });
   await writeWorkspaceNotifications({
@@ -8300,7 +8314,7 @@ route("POST", "/api/posts/comments", async ({ req, res, user }) => {
     type: "post_mention",
     entityType: "post",
     entityId: postId,
-    message: "You were mentioned in a post comment.",
+    message: comment.content,
     recipientIds: mentionedIds,
   });
   const profiles = await getWorkspaceProfileMap([user.id]);
